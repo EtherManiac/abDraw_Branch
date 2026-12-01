@@ -13,6 +13,7 @@ from functools import partial
 from shapes import Shape, make_primitive_ports, set_port_grid, STANDARD_PINS
 from file_manager import FileManager
 from image_assets import IMAGE_FORMATS, embed_image
+from viewport_rendering import ViewportImages, WirePreview
 from canvas_manager import (CanvasManager, LINE_TYPES,
                             DASH_PATTERNS, DASH_ORDER, DASH_LABELS)
 from dialogs import (LabelInputDialog, SheetSizeDialog, NoteStyleDialog,
@@ -86,21 +87,37 @@ class ZoomCanvas(tk.Canvas):
         super().__init__(master, **kw)
         self.zoom = 1.0
         self._raster_refs = {}
+        self._zoom_styles = {}
+        self._applied_styles = {}
+        self._next_style_tag = 0
 
     def create_raster(self, x, y, raster, **kw):
         from PIL import ImageTk
 
         photo = ImageTk.PhotoImage(raster, master=self)
-        item = super().create_image(self._w2s(x), self._w2s(y),
-                                    image=photo, anchor=tk.NW, **kw)
+        return self.place_photo(self._w2s(x), self._w2s(y), photo, **kw)
+
+    def place_photo(self, screen_x, screen_y, photo, **kw):
+        item = super().create_image(screen_x, screen_y, image=photo, anchor=tk.NW, **kw)
         self._raster_refs[item] = photo
         return item
+
+    def update_raster(self, item, x, y, raster):
+        from PIL import ImageTk
+
+        photo = ImageTk.PhotoImage(raster, master=self)
+        self.itemconfigure(item, image=photo)
+        self._raster_refs[item] = photo
+        self.coords(item, x, y)
 
     def delete(self, *tags):
         if self._raster_refs:
             for tag in tags:
-                for item in self.find_withtag(tag):
-                    self._raster_refs.pop(item, None)
+                if isinstance(tag, int):
+                    self._raster_refs.pop(tag, None)
+                else:
+                    for item in self.find_withtag(tag):
+                        self._raster_refs.pop(item, None)
         super().delete(*tags)
 
     def _w2s(self, v):
@@ -117,11 +134,11 @@ class ZoomCanvas(tk.Canvas):
         return tuple(self._w2s(a) if isinstance(a, (int, float)) else a
                      for a in args)
 
-    def _scale_font(self, font):
+    def _scale_font(self, font, zoom):
         if isinstance(font, (tuple, list)) and len(font) >= 2 \
                 and isinstance(font[1], (int, float)):
             size = font[1]
-            new = max(1, int(round(abs(size) * self.zoom)))
+            new = max(1, int(round(abs(size) * zoom)))
             new = -new if size < 0 else new
             return (font[0], new) + tuple(font[2:])
         return font
@@ -134,7 +151,7 @@ class ZoomCanvas(tk.Canvas):
     OVERLAY_TAGS = frozenset((
         "marquee", "group_highlight", "highlight", "resize_handle",
         "endpoint_handle", "snap_indicator", "label_highlight",
-        "net_highlight", "ortho_preview",
+        "net_highlight", "ortho_preview", "image_resize_preview",
     ))
 
     def _is_overlay(self, kw):
@@ -145,10 +162,10 @@ class ZoomCanvas(tk.Canvas):
             tags = (tags,)
         return any(t in self.OVERLAY_TAGS for t in tags)
 
-    def _scale_kw(self, kw):
+    def _scale_kw(self, kw, zoom=None):
         if self._is_overlay(kw):
             return kw          # chrome keeps a constant screen stroke
-        z = self.zoom
+        z = self.zoom if zoom is None else zoom
         w = kw.get("width")
         if isinstance(w, (int, float)):
             kw["width"] = w * z
@@ -164,29 +181,67 @@ class ZoomCanvas(tk.Canvas):
                 kw["dash"] = tuple(max(1, int(round(d * z))) for d in dash)
             except TypeError:
                 pass
+        if "font" in kw:
+            kw["font"] = self._scale_font(kw["font"], z)
         return kw
+
+    def _styled(self, kw):
+        if self._is_overlay(kw):
+            return kw
+        style = tuple((name, tuple(value) if isinstance(value, list) else value)
+                      for name in ("width", "arrowshape", "dash", "font")
+                      if (value := kw.get(name)) is not None)
+        if style:
+            tag = self._zoom_styles.get(style)
+            if tag is None:
+                tag = f"zoom_style_{self._next_style_tag}"
+                self._next_style_tag += 1
+                self._zoom_styles[style] = tag
+            tags = kw.get("tags", ())
+            kw["tags"] = ((tags,) if isinstance(tags, str) else tuple(tags)) + (tag,)
+        return self._scale_kw(kw)
+
+    def rescale(self, zoom, *, interactive=False):
+        """Scale retained vector geometry and update styles by shared tag."""
+        ratio = zoom / self.zoom
+        self.zoom = zoom
+        super().scale("all", 0, 0, ratio, ratio)
+        # Bucket paint styles during a gesture. Geometry still uses exact zoom.
+        step = 1.25
+        style_zoom = step ** round(math.log(zoom, step)) if interactive else zoom
+        self.apply_zoom_styles(style_zoom)
+
+    def apply_zoom_styles(self, zoom=None):
+        for style, tag in self._zoom_styles.items():
+            options = self._scale_kw(dict(style), zoom)
+            if options != self._applied_styles.get(tag):
+                self.itemconfigure(tag, **options)
+                self._applied_styles[tag] = options
+
+    def prune_zoom_styles(self):
+        for style, tag in list(self._zoom_styles.items()):
+            if not self.find_withtag(tag):
+                del self._zoom_styles[style]
+                self._applied_styles.pop(tag, None)
 
     # --- drawing: world -> screen ---
     def create_line(self, *args, **kw):
-        return super().create_line(*self._scale_coords(args), **self._scale_kw(kw))
+        return super().create_line(*self._scale_coords(args), **self._styled(kw))
 
     def create_rectangle(self, *args, **kw):
-        return super().create_rectangle(*self._scale_coords(args), **self._scale_kw(kw))
+        return super().create_rectangle(*self._scale_coords(args), **self._styled(kw))
 
     def create_oval(self, *args, **kw):
-        return super().create_oval(*self._scale_coords(args), **self._scale_kw(kw))
+        return super().create_oval(*self._scale_coords(args), **self._styled(kw))
 
     def create_polygon(self, *args, **kw):
-        return super().create_polygon(*self._scale_coords(args), **self._scale_kw(kw))
+        return super().create_polygon(*self._scale_coords(args), **self._styled(kw))
 
     def create_arc(self, *args, **kw):
-        return super().create_arc(*self._scale_coords(args), **self._scale_kw(kw))
+        return super().create_arc(*self._scale_coords(args), **self._styled(kw))
 
     def create_text(self, x, y, **kw):
-        if "font" in kw:
-            kw = dict(kw)
-            kw["font"] = self._scale_font(kw["font"])
-        return super().create_text(self._w2s(x), self._w2s(y), **kw)
+        return super().create_text(self._w2s(x), self._w2s(y), **self._styled(kw))
 
     # --- mutate existing items ---
     def coords(self, item, *args):
@@ -253,6 +308,16 @@ class DrawingApp:
         self.grid_spacing = 20
         self.snap_to_grid = True
         self.last_canvas_size = (0, 0)
+        self._grid_key = None
+        self._wheel_target = None
+        self._wheel_frame = None
+        self._wheel_debounce = None
+        self._wheel_active = False
+        self._wheel_origin = None
+        self._wire_preview = None
+        self._raster_scroll = None
+        self._pin_labels_hidden = False
+        self._zoom_grid_hidden = False
         set_port_grid(self.grid_spacing if self.snap_to_grid else 0)
 
         # Label editing
@@ -263,6 +328,8 @@ class DrawingApp:
         self.resizing_shape = False
         self.resize_handle = None
         self.resize_center = None
+        self._resizing_image = None
+        self._image_resize_outline = None
         self._clipboard_image_at_copy = None
 
         # Group (marquee) selection state — Phase A
@@ -279,10 +346,22 @@ class DrawingApp:
         # be converted to dispatch on it in later phases.
         self.interaction = None
 
+        # Panning owns its mouse gesture independently of the drawing tool.
+        self._space_down = False
+        self._pan_button = None
+        self._pan_world = None
+        self._left_drawing = False
+        self._left_was_pan = False
+        self._cursor_before_pan = None
+        self._motion_timer = None
+        self._pending_motion = None
+
         # Ortho multi-click drawing state
         self.ortho_in_progress = False
         self.ortho_start = None
         self.ortho_waypoints = []
+        self._ortho_preview_id = None
+        self._ortho_preview_points = None
 
         # Ortho / line waypoint editing state (select tool)
         # Values: None | "start" | "end" | int (waypoint index)
@@ -484,9 +563,13 @@ class DrawingApp:
         vbar = ttk.Scrollbar(canvas_container, orient=tk.VERTICAL)
         hbar = ttk.Scrollbar(canvas_container, orient=tk.HORIZONTAL)
         self.canvas = ZoomCanvas(canvas_container, bg="#B8B8B8", cursor="crosshair",
-                                xscrollcommand=hbar.set, yscrollcommand=vbar.set)
-        vbar.config(command=self.canvas.yview)
-        hbar.config(command=self.canvas.xview)
+                                xscrollcommand=lambda *args: self._scroll_notice(hbar, *args),
+                                yscrollcommand=lambda *args: self._scroll_notice(vbar, *args))
+        self._canvas_inset = sum(self.canvas.winfo_pixels(self.canvas.cget(option))
+                                 for option in ("borderwidth", "highlightthickness"))
+        self.viewport_images = ViewportImages(self)
+        vbar.config(command=lambda *args: self._scroll_view(self.canvas.yview, *args))
+        hbar.config(command=lambda *args: self._scroll_view(self.canvas.xview, *args))
 
         self.canvas.grid(row=0, column=0, sticky="nsew")
         vbar.grid(row=0, column=1, sticky="ns")
@@ -695,12 +778,22 @@ class DrawingApp:
         self.status_bar.config(text="Image inserted — drag corners to resize or press Ctrl+P to edit pins")
 
     def setup_bindings(self):
-        self.canvas.bind("<Button-1>", self.on_press)
-        self.canvas.bind("<Button-3>", self.on_right_click)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        self.canvas.bind("<Double-Button-1>", self.on_double_click)
-        self.canvas.bind("<Motion>", self.on_mouse_move)
+        # Tk's Aqua backend reverses the middle and right button numbers.
+        windowing = self.root.tk.call("tk", "windowingsystem")
+        self._wheel_delta_unit = 120 if windowing == "win32" else None
+        middle, right = (3, 2) if windowing == "aqua" else (2, 3)
+        self.canvas.bind("<Button-1>", self._left_press)
+        self.canvas.bind("<Double-Button-1>", lambda e: self._left_press(e, double=True))
+        self.canvas.bind(f"<Button-{right}>", self.on_right_click)
+        self.canvas.bind("<B1-Motion>", self._left_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._left_release)
+        self.canvas.bind(f"<Button-{middle}>", lambda e: self._start_pan(e, middle))
+        self.canvas.bind(f"<B{middle}-Motion>", self._pan_motion)
+        self.canvas.bind(f"<ButtonRelease-{middle}>", lambda e: self._end_pan(e, middle))
+        self.canvas.bind("<Motion>", self._hover_motion)
+        self.root.bind("<KeyPress-space>", self._space_press)
+        self.root.bind("<KeyRelease-space>", self._space_release)
+        self.root.bind("<FocusOut>", self._clear_space)
 
         self.root.bind("<Control-n>", lambda e: self.file_manager.new_drawing())
         self.root.bind("<Control-o>", lambda e: self.file_manager.open_drawing())
@@ -729,9 +822,13 @@ class DrawingApp:
         self.root.bind("<Control-plus>", lambda e: self.zoom_in())
         self.root.bind("<Control-minus>", lambda e: self.zoom_out())
         self.root.bind("<Control-0>", lambda e: self.zoom_reset())
-        self.canvas.bind("<MouseWheel>", self._on_ctrl_wheel)
+        self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<Button-4>", lambda e: self.zoom_at_cursor(e, 1.1))
         self.canvas.bind("<Button-5>", lambda e: self.zoom_at_cursor(e, 1 / 1.1))
+        navigation_tag = f"abdraw_navigation_{self.canvas}"
+        self.canvas.bindtags((navigation_tag,) + self.canvas.bindtags())
+        self.canvas.bind_class(navigation_tag, "<KeyPress>", lambda e: self._finish_wheel())
+        self.root.bind("<ButtonPress-1>", lambda e: self._finish_wheel(), add="+")
 
     # ------------------------------------------------------------------
     # Tool selection
@@ -741,6 +838,12 @@ class DrawingApp:
         """Clear EVERY in-progress mouse-interaction flag and its canvas
         decoration. One authoritative reset, called on tool switch and sheet
         switch, so no drag state can leak across modes."""
+        self.canvas_manager.finish_junctions()
+        self._flush_motion(discard=True)
+        self._finish_image_resize()
+        if self.canvas_manager.temp_shape:
+            self.canvas.delete(self.canvas_manager.temp_shape)
+            self.canvas_manager.temp_shape = None
         self.interaction = None
         self.editing_label = False
         self.label_shape = None
@@ -760,10 +863,12 @@ class DrawingApp:
             self.canvas.delete(tag)
 
     def select_tool(self, tool):
+        self._finish_wheel()
         if self.ortho_in_progress:
             self._cancel_ortho_drawing()
 
         self.current_tool = tool
+        self.canvas.focus_set()
         self.canvas_manager.clear_selection()
         self._reset_interaction_state()
 
@@ -945,33 +1050,39 @@ class DrawingApp:
         self.ortho_in_progress = False
         self.ortho_start = None
         self.ortho_waypoints = []
-        self.canvas.delete("ortho_preview")
+        self._clear_ortho_preview()
+
+    def _clear_ortho_preview(self):
+        if self._ortho_preview_id is not None:
+            self.canvas.delete(self._ortho_preview_id)
+        self._ortho_preview_id = None
+        self._ortho_preview_points = None
 
     def _update_ortho_preview(self, mouse_x, mouse_y):
         """Redraw the dashed preview line from start through waypoints to mouse."""
-        self.canvas.delete("ortho_preview")
         if not self.ortho_in_progress or not self.ortho_start:
             return
         all_pts = [self.ortho_start] + self.ortho_waypoints + [[mouse_x, mouse_y]]
         path = CanvasManager.ortho_path(all_pts, "h_first")
         flat = [c for pt in path for c in pt]
-        if len(flat) < 4:
+        if len(flat) < 4 or flat == self._ortho_preview_points:
             return
-        kw = dict(fill=self.canvas_manager.ink(self.current_color), width=self.line_width,
-                  dash=(4, 4), joinstyle=tk.MITER, tags="ortho_preview")
-        if self.current_tool == "ortho_arrow":
-            kw.update(arrow=tk.LAST, arrowshape=(16, 20, 6))
-        self.canvas.create_line(*flat, **kw)
+        self._ortho_preview_points = flat
+        if self._ortho_preview_id is None:
+            kw = dict(fill=self.canvas_manager.ink(self.current_color), width=self.line_width,
+                      dash=(4, 4), joinstyle=tk.MITER, tags="ortho_preview")
+            if self.current_tool == "ortho_arrow":
+                kw.update(arrow=tk.LAST, arrowshape=(16, 20, 6))
+            self._ortho_preview_id = self.canvas.create_line(*flat, **kw)
+        else:
+            self.canvas.coords(self._ortho_preview_id, *flat)
 
     def _finalize_ortho_line(self, end_x, end_y):
         """Create the final ortho Shape from all accumulated points."""
         x1, y1 = self.ortho_start
         waypoints = [list(wp) for wp in self.ortho_waypoints]
 
-        self.canvas.delete("ortho_preview")
-        self.ortho_in_progress = False
-        self.ortho_start = None
-        self.ortho_waypoints = []
+        self._cancel_ortho_drawing()
 
         if abs(end_x - x1) < 3 and abs(end_y - y1) < 3 and not waypoints:
             return  # Too small — ignore
@@ -1007,16 +1118,120 @@ class DrawingApp:
     # Mouse events
     # ------------------------------------------------------------------
 
+    def _space_press(self, event):
+        if event.widget in (self.canvas, self.root):
+            self._space_down = True
+            return "break"
+
+    def _space_release(self, event):
+        self._space_down = False
+        if event.widget in (self.canvas, self.root):
+            return "break"
+
+    def _clear_space(self, event):
+        if event.widget in (self.canvas, self.root):
+            self._space_down = False
+
+    def _start_pan(self, event, button):
+        if self._pan_button is None:
+            self._finish_wheel()
+            self._flush_motion()
+            self._pan_button = button
+            if self._left_drawing:
+                # A drawing gesture released during a pan ends where it paused.
+                self._pan_world = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+            self._cursor_before_pan = self.canvas.cget("cursor")
+            self.canvas.configure(cursor="hand2")
+            self.canvas.scan_mark(event.x, event.y)
+        return "break"
+
+    def _pan_motion(self, event):
+        if self._pan_button is not None:
+            # Tk scans in viewport pixels. A gain of one follows the pointer.
+            self.canvas.scan_dragto(event.x, event.y, gain=1)
+        return "break"
+
+    def _end_pan(self, event, button):
+        if self._pan_button == button:
+            self._pan_button = None
+            self._pan_world = None
+            self.canvas.configure(cursor=self._cursor_before_pan)
+            self.viewport_images.refresh()
+            self.on_mouse_move(event)
+        return "break"
+
+    def _left_press(self, event, double=False):
+        self._finish_wheel()
+        if self._space_down or self._pan_button is not None:
+            self._left_was_pan = True
+            return self._start_pan(event, 1)
+        self._flush_motion()
+        self.canvas.focus_set()
+        # Tk can count a preceding Space+click toward a double-click.
+        use_double = double and not self._left_was_pan
+        self._left_was_pan = False
+        self._left_drawing = True
+        if use_double:
+            self.on_double_click(event)
+        else:
+            self.on_press(event)
+
+    def _left_motion(self, event):
+        if self._pan_button is not None:
+            return self._pan_motion(event)
+        if self._left_drawing:
+            self._queue_motion(self.on_drag, event)
+
+    def _left_release(self, event):
+        if self._pan_button == 1:
+            return self._end_pan(event, 1)
+        if self._left_drawing:
+            self._flush_motion()
+            self._left_drawing = False
+            self.on_release(event, world=self._pan_world)
+        if self._left_was_pan or self._pan_button is not None:
+            return "break"
+
+    def _hover_motion(self, event):
+        if self.ortho_in_progress and self._pan_button is None:
+            self._queue_motion(self.on_mouse_move, event)
+
+    def _queue_motion(self, handler, event):
+        if self._motion_timer is None:
+            handler(event)
+            self._motion_timer = self.canvas.after(8, self._dispatch_motion)
+        else:
+            self._pending_motion = (handler, event)
+
+    def _dispatch_motion(self):
+        self._motion_timer = None
+        pending, self._pending_motion = self._pending_motion, None
+        if pending:
+            self._queue_motion(*pending)
+
+    def _flush_motion(self, *, discard=False):
+        if self._motion_timer is not None:
+            self.canvas.after_cancel(self._motion_timer)
+            self._motion_timer = None
+        pending, self._pending_motion = self._pending_motion, None
+        if pending and not discard:
+            handler, event = pending
+            handler(event)
+
     def on_mouse_move(self, event):
         """Update ortho preview on plain mouse movement (no button held)."""
-        if self.ortho_in_progress:
+        if self.ortho_in_progress and self._pan_button is None:
             x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
             x, y = self._snap_wire_draw_point(x, y)
             self._update_ortho_preview(x, y)
 
     def on_right_click(self, event):
         """Right-click: finalize an in-progress ortho line at the cursor position."""
+        if self._pan_button is not None:
+            return "break"
+        self._finish_wheel()
         if self.ortho_in_progress:
+            self._flush_motion(discard=True)
             x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
             x, y = self._snap_wire_draw_point(x, y)
             self._finalize_ortho_line(x, y)
@@ -1288,11 +1503,14 @@ class DrawingApp:
             return
         dx = x - self.canvas_manager.drag_data["x"]
         dy = y - self.canvas_manager.drag_data["y"]
+        if not (dx or dy):
+            return
+        self._record_drag_start()
         shape.net_label_dx = (shape.net_label_dx or 0) + dx
         shape.net_label_dy = (shape.net_label_dy or 0) + dy
         self.canvas_manager.drag_data["x"] = x
         self.canvas_manager.drag_data["y"] = y
-        self.canvas_manager.redraw_shape(shape)
+        self.canvas.move(self.canvas_manager.netlabel_tag(shape), dx, dy)
         self.file_manager.mark_modified()
 
     def _drag_slice_label(self, x, y):
@@ -1301,11 +1519,14 @@ class DrawingApp:
             return
         dx = x - self.canvas_manager.drag_data["x"]
         dy = y - self.canvas_manager.drag_data["y"]
+        if not (dx or dy):
+            return
+        self._record_drag_start()
         shape.slice_label_dx = (shape.slice_label_dx or 0) + dx
         shape.slice_label_dy = (shape.slice_label_dy or 0) + dy
         self.canvas_manager.drag_data["x"] = x
         self.canvas_manager.drag_data["y"] = y
-        self.canvas_manager.redraw_shape(shape)
+        self.canvas.move(self.canvas_manager.slicelabel_tag(shape), dx, dy)
         self.file_manager.mark_modified()
 
     def _drag_resize(self, x, y):
@@ -1314,9 +1535,13 @@ class DrawingApp:
             return
         if self.snap_to_grid:
             x, y = self.snap_point(x, y)
+        drag = self.canvas_manager.drag_data
+        if drag.get("resize_point") == (x, y):
+            return
+        drag["resize_point"] = (x, y)
+        self._record_drag_start()
 
         if shape.shape_type == "image":
-            self._record_drag_start()
             left = self.resize_handle in ("nw", "sw")
             top = self.resize_handle in ("nw", "ne")
             ax = shape.x2 if left else shape.x1
@@ -1368,25 +1593,50 @@ class DrawingApp:
             elif self.resize_handle == 'sw': shape.x1, shape.y2 = x, y
             elif self.resize_handle == 'se': shape.x2, shape.y2 = x, y
 
-        self.canvas_manager.redraw_shape(shape)
-        if shape.shape_type == "image":
-            self.canvas_manager.update_connected_lines(shape)
-        self.canvas.delete("resize_handle")
-        self.draw_resize_handles(shape)
-        self.canvas.delete("highlight")
-        coords = [shape.x1, shape.y1, shape.x2, shape.y2]
-        self.canvas.create_rectangle(
-            min(coords[0::2]) - 5, min(coords[1::2]) - 5,
-            max(coords[0::2]) + 5, max(coords[1::2]) + 5,
-            outline="blue", dash=(5, 5), width=2, tags="highlight"
-        )
+        outline_only = shape.shape_type == "image" and self._preview_image_resize(shape)
+        self.canvas_manager.redraw_shape(shape, retain_body=True, defer_raster=outline_only)
+        self.canvas_manager.update_connected_lines(shape, defer_junctions=True)
+        self.draw_resize_handles(shape, update=True)
+        left, top, right, bottom = shape.get_bounds()
+        self.canvas.coords("highlight", left - 5, top - 5, right + 5, bottom + 5)
+        self.canvas.tag_raise("resize_handle")
         self.file_manager.mark_modified()
+
+    def _preview_image_resize(self, shape):
+        if self._resizing_image is not None and self._resizing_image is not shape:
+            self._finish_image_resize()
+        if self._resizing_image is None:
+            self.viewport_images.begin_resize(shape)
+        self._resizing_image = shape
+        left, top, right, bottom = bounds = shape.get_bounds()
+        pixel_area = (right - left) * (bottom - top) * self.canvas.zoom ** 2
+        if self._image_resize_outline is None:
+            if pixel_area <= 400_000:
+                return False
+            self.canvas.itemconfigure(shape.canvas_id, state="hidden")
+            self._image_resize_outline = self.canvas.create_rectangle(
+                *bounds, outline="#2265c4", dash=(4, 3), width=2,
+                tags="image_resize_preview")
+        else:
+            self.canvas.coords(self._image_resize_outline, *bounds)
+        return True
+
+    def _finish_image_resize(self):
+        shape, self._resizing_image = self._resizing_image, None
+        if self._image_resize_outline is not None:
+            self.canvas.delete(self._image_resize_outline)
+            self._image_resize_outline = None
+        if shape is not None and any(item is shape for item in self.canvas_manager.shapes):
+            self.viewport_images.refresh()
 
     def _drag_label(self, x, y):
         if not (self.editing_label and self.label_shape):
             return
         dx = x - self.canvas_manager.drag_data["x"]
         dy = y - self.canvas_manager.drag_data["y"]
+        if not (dx or dy):
+            return
+        self._record_drag_start()
         self.canvas.move(self.label_shape.label_canvas_id, dx, dy)
         self.canvas.move("label_highlight", dx, dy)
         self.label_shape.label_offset_x += dx
@@ -1405,28 +1655,19 @@ class DrawingApp:
             cx, cy = self.snap_point(x, y) if self.snap_to_grid else (x, y)
             p0, p1 = shape.waypoints[i], shape.waypoints[i + 1]
             horizontal = abs(p1[0] - p0[0]) >= abs(p1[1] - p0[1])
-            if horizontal:          # slide vertically
-                p0[1] = cy
-                p1[1] = cy
-            else:                    # slide horizontally
-                p0[0] = cx
-                p1[0] = cx
+            axis, value = (1, cy) if horizontal else (0, cx)
+            if p0[axis] == p1[axis] == value:
+                return
+            self._record_drag_start()
+            p0[axis] = p1[axis] = value
             shape.user_routed = True
-            self.canvas_manager.redraw_shape(shape)
-            self.canvas.delete("endpoint_handle")
-            self.draw_ortho_handles(shape)
-            self.canvas.delete("highlight")
-            all_x = [shape.x1, shape.x2] + [wp[0] for wp in shape.waypoints]
-            all_y = [shape.y1, shape.y2] + [wp[1] for wp in shape.waypoints]
-            self.canvas.create_rectangle(
-                min(all_x) - 5, min(all_y) - 5, max(all_x) + 5, max(all_y) + 5,
-                outline="blue", dash=(5, 5), width=2, tags="highlight")
-            self.file_manager.mark_modified()
+            self._refresh_ortho_drag(shape)
 
     def _drag_waypoint(self, x, y):
         shape = self.canvas_manager.selected_shape
         if self.editing_waypoint is None or not shape:
             return
+        self._record_drag_start()
 
         if self.editing_waypoint in ("start", "end"):
             # Endpoints participate in shape snapping
@@ -1451,17 +1692,18 @@ class DrawingApp:
             shape.waypoints[self.editing_waypoint] = [x, y]
             shape.user_routed = True   # explicit manual edit wins
 
-        self.canvas_manager.redraw_shape(shape)
-        self.canvas.delete("endpoint_handle")
-        self.draw_ortho_handles(shape)
-        self.canvas.delete("highlight")
+        self._refresh_ortho_drag(shape)
+
+    def _refresh_ortho_drag(self, shape):
+        cm = self.canvas_manager
+        with cm.routing_batch():
+            cm.update_wire_geometry(shape)
+        cm.defer_junctions()
+        self.draw_ortho_handles(shape, update=True)
         all_x = [shape.x1, shape.x2] + [wp[0] for wp in shape.waypoints]
         all_y = [shape.y1, shape.y2] + [wp[1] for wp in shape.waypoints]
-        self.canvas.create_rectangle(
-            min(all_x) - 5, min(all_y) - 5, max(all_x) + 5, max(all_y) + 5,
-            outline="blue", dash=(5, 5), width=2, tags="highlight"
-        )
-        self.file_manager.mark_modified()
+        self.canvas.coords("highlight", min(all_x) - 5, min(all_y) - 5,
+                           max(all_x) + 5, max(all_y) + 5)
 
     def _drag_endpoint(self, x, y):
         if not (self.canvas_manager.editing_endpoint and self.canvas_manager.selected_shape):
@@ -1485,13 +1727,16 @@ class DrawingApp:
                 x, y, self.canvas_manager.selected_shape)
             if not snap_shape and self.snap_to_grid:
                 snap_x, snap_y = self.snap_point(x, y)
+        self._record_drag_start()
         if self.canvas_manager.editing_endpoint == "start":
             self.canvas_manager.selected_shape.x1 = snap_x
             self.canvas_manager.selected_shape.y1 = snap_y
         else:
             self.canvas_manager.selected_shape.x2 = snap_x
             self.canvas_manager.selected_shape.y2 = snap_y
-        self.canvas_manager.redraw_shape(self.canvas_manager.selected_shape)
+        self.canvas_manager.update_wire_geometry(self.canvas_manager.selected_shape)
+        if not _sel.annotation:
+            self.canvas_manager.defer_junctions()
         self.canvas.delete("endpoint_handle")
         self.draw_endpoint_handles(self.canvas_manager.selected_shape)
         self.canvas.delete("snap_indicator")
@@ -1513,10 +1758,13 @@ class DrawingApp:
             return
         dx = x - self.canvas_manager.drag_data["x"]
         dy = y - self.canvas_manager.drag_data["y"]
+        if dx == 0 and dy == 0:
+            return
         shape = self.canvas_manager.selected_shape
-        if shape.shape_type == "image" and (dx or dy):
-            self._record_drag_start()
+        self._record_drag_start()
         self.canvas.move(shape.canvas_id, dx, dy)
+        if shape.shape_type == "image":
+            self.viewport_images.move_outline(shape, dx, dy)
         self.canvas.move("highlight", dx, dy)
         self.canvas.move("endpoint_handle", dx, dy)
         self.canvas.move("resize_handle", dx, dy)
@@ -1530,7 +1778,7 @@ class DrawingApp:
             shape.x2 += dx;  shape.y2 += dy
         for wp in shape.waypoints:
             wp[0] += dx;  wp[1] += dy
-        self.canvas_manager.update_connected_lines(shape)
+        self.canvas_manager.update_connected_lines(shape, defer_junctions=True)
         self.canvas_manager.drag_data["x"] = x
         self.canvas_manager.drag_data["y"] = y
         self.file_manager.mark_modified()
@@ -1540,18 +1788,19 @@ class DrawingApp:
             draw_x, draw_y = self._snap_wire_draw_point(x, y)
         else:
             draw_x, draw_y = self.snap_point(x, y)
-        if self.canvas_manager.temp_shape:
-            self.canvas.delete(self.canvas_manager.temp_shape)
+        drag = self.canvas_manager.drag_data
+        if drag.get("preview_point") == (draw_x, draw_y):
+            return
+        drag["preview_point"] = (draw_x, draw_y)
         self.canvas_manager.temp_shape = self.draw_preview(
-            self.canvas_manager.drag_data["x"],
-            self.canvas_manager.drag_data["y"],
-            draw_x, draw_y
+            drag["x"], drag["y"], draw_x, draw_y, self.canvas_manager.temp_shape
         )
 
-    def on_release(self, event):
+    def on_release(self, event, world=None):
         # Convert viewport pixels to canvas coords so hit-testing and
         # placement stay correct when the sheet is scrolled.
-        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        x, y = world if world is not None else (
+            self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
 
         # Handler-refactor Phase 3: capture the mode stamped in on_press,
         # then dispatch. Each _release_* handler keeps its legacy-flag guard.
@@ -1616,6 +1865,7 @@ class DrawingApp:
             self.status_bar.config(
                 text=f"Moved {n} object{'s' if n != 1 else ''} (group)")
         self.group_anchor = None
+        self.canvas_manager.finish_junctions()
 
     def _release_net_label(self, x, y):
         if self.editing_net_label is None:
@@ -1636,31 +1886,22 @@ class DrawingApp:
                 shape.net_label_t = t
                 shape.net_label_dx = lx - ax
                 shape.net_label_dy = ly - ay
-        self.canvas_manager.record_state()
         self.status_bar.config(text="Net label moved")
 
     def _release_slice_label(self, x, y):
         if self.editing_slice_label is None:
             return
         self.editing_slice_label = None
-        self.canvas_manager.record_state()
         self.status_bar.config(text="Slice label moved")
 
     def _release_resize(self, x, y):
+        self._finish_image_resize()
         if not self.resizing_shape:
             return
-        shape = self.canvas_manager.selected_shape
         self.resizing_shape = False
         self.resize_handle = None
         self.resize_center = None
-        if shape:
-            # Pin anchors moved with the resized bounds; wires bound to this
-            # shape's pins were left at their pre-resize position throughout
-            # the drag (only redraw_shape ran on every tick) — snap them onto
-            # the shape's new pin positions now.
-            self.canvas_manager.update_connected_lines(shape)
-        if shape and shape.shape_type != "image":
-            self.canvas_manager.record_state()
+        self.canvas_manager.finish_junctions()
         self.status_bar.config(text="Shape resized")
 
     def _release_label(self, x, y):
@@ -1668,7 +1909,6 @@ class DrawingApp:
             return
         self.canvas.delete("label_highlight")
         self.editing_label = False
-        self.canvas_manager.record_state()
         self.label_shape = None
         self.status_bar.config(text="Label repositioned")
 
@@ -1676,11 +1916,14 @@ class DrawingApp:
         if self.editing_segment is None:
             return
         self.editing_segment = None
-        self.canvas_manager.record_state()
+        self.canvas_manager.finish_junctions()
         self.status_bar.config(text="Segment moved")
 
     def _release_waypoint(self, x, y):
         if self.editing_waypoint is None:
+            return
+        if not self.canvas_manager.drag_data.get("undo_recorded"):
+            self.editing_waypoint = None
             return
         shape = self.canvas_manager.selected_shape
         if self.editing_waypoint in ("start", "end") and shape:
@@ -1708,25 +1951,32 @@ class DrawingApp:
         else:
             self.status_bar.config(text="Waypoint moved")
         self.editing_waypoint = None
-        self.canvas_manager.record_state()
+        if shape:
+            self.canvas_manager.update_wire_geometry(shape)
+        self.canvas_manager.finish_junctions()
 
     def _release_endpoint(self, x, y):
         if not (self.canvas_manager.editing_endpoint and self.canvas_manager.selected_shape):
             return
         _sel = self.canvas_manager.selected_shape
+        if not self.canvas_manager.drag_data.get("undo_recorded"):
+            self.canvas_manager.editing_endpoint = None
+            return
         if getattr(_sel, 'annotation', False):
             # Annotation arrows never bind; drop any stale connection.
             _sel.connections = [c for c in _sel.connections
                                 if c.get('endpoint') != self.canvas_manager.editing_endpoint]
             self.canvas.delete("snap_indicator")
             self.canvas_manager.editing_endpoint = None
-            self.canvas_manager.record_state()
-            self.file_manager.mark_modified()
             return
         snap_x, snap_y, snap_shape = self.canvas_manager.get_snap_point(
             x, y, self.canvas_manager.selected_shape)
         if not snap_shape and self.snap_to_grid:
             snap_x, snap_y = self.snap_point(x, y)
+        if self.canvas_manager.editing_endpoint == "start":
+            _sel.x1, _sel.y1 = snap_x, snap_y
+        else:
+            _sel.x2, _sel.y2 = snap_x, snap_y
         if snap_shape:
             self.canvas_manager.selected_shape.connections = [
                 c for c in self.canvas_manager.selected_shape.connections
@@ -1748,24 +1998,27 @@ class DrawingApp:
             ]
         self.canvas.delete("snap_indicator")
         self.canvas_manager.editing_endpoint = None
-        self.canvas_manager.record_state()
-        self.file_manager.mark_modified()
+        self.canvas_manager.update_wire_geometry(_sel)
+        self.canvas.delete("endpoint_handle")
+        self.draw_endpoint_handles(_sel)
+        self.canvas_manager.finish_junctions()
 
     def _release_move(self, x, y):
         if not self.canvas_manager.selected_shape:
             return
         start_x = self.canvas_manager.drag_data.get("start_x", x)
         start_y = self.canvas_manager.drag_data.get("start_y", y)
-        if abs(x - start_x) > 2 or abs(y - start_y) > 2:
+        if self.canvas_manager.drag_data.get("undo_recorded") and (
+                abs(x - start_x) > 2 or abs(y - start_y) > 2):
             shape = self.canvas_manager.selected_shape
-            if shape.shape_type == "image":
-                self._record_drag_start()
             if self.snap_to_grid:
                 snapped_x1, snapped_y1 = self.snap_point(shape.x1, shape.y1)
                 snap_dx = snapped_x1 - shape.x1
                 snap_dy = snapped_y1 - shape.y1
                 if abs(snap_dx) > 0.1 or abs(snap_dy) > 0.1:
                     self.canvas.move(shape.canvas_id, snap_dx, snap_dy)
+                    if shape.shape_type == "image":
+                        self.viewport_images.move_outline(shape, snap_dx, snap_dy)
                     self.canvas.move("highlight", snap_dx, snap_dy)
                     self.canvas.move("endpoint_handle", snap_dx, snap_dy)
                     self.canvas.move("resize_handle", snap_dx, snap_dy)
@@ -1779,9 +2032,8 @@ class DrawingApp:
                         shape.x2 += snap_dx;  shape.y2 += snap_dy
                     for wp in shape.waypoints:
                         wp[0] += snap_dx;  wp[1] += snap_dy
-                    self.canvas_manager.update_connected_lines(shape)
-            if shape.shape_type != "image":
-                self.canvas_manager.record_state()
+                    self.canvas_manager.update_connected_lines(shape, defer_junctions=True)
+        self.canvas_manager.finish_junctions()
 
     def _release_draw(self, x, y):
         if self.current_tool == "text":
@@ -1851,6 +2103,7 @@ class DrawingApp:
         items = self.canvas.find_overlapping(x - 5, y - 5, x + 5, y + 5)
         for item in reversed(items):
             if "shape" in self.canvas.gettags(item):
+                item = self.viewport_images.hit_target(item)
                 for shape in self.canvas_manager.shapes:
                     if shape.canvas_id == item and shape.shape_type == "image":
                         self.interaction = None
@@ -1909,14 +2162,20 @@ class DrawingApp:
     # Drawing helpers
     # ------------------------------------------------------------------
 
-    def draw_preview(self, x1, y1, x2, y2):
+    def draw_preview(self, x1, y1, x2, y2, item=None):
         """Draw preview for regular (single-gesture) drawing tools."""
         cc = self.canvas_manager.ink(self.current_color)
+
+        def draw(create, *coords, **style):
+            if item is not None:
+                self.canvas.coords(item, *coords)
+                return item
+            return create(*coords, **style)
         if self.current_tool in ("line", "annotation_line"):
-            return self.canvas.create_line(x1, y1, x2, y2,
+            return draw(self.canvas.create_line, x1, y1, x2, y2,
                                            fill=cc, width=self.line_width, dash=(4, 4))
         elif self.current_tool in ("arrow", "annotation_arrow"):
-            return self.canvas.create_line(x1, y1, x2, y2, fill=cc,
+            return draw(self.canvas.create_line, x1, y1, x2, y2, fill=cc,
                                            width=self.line_width, arrow=tk.LAST,
                                            arrowshape=(16, 20, 6), dash=(4, 4))
         elif self.current_tool in ("block_arrow", "block_arrow_outline",
@@ -1926,39 +2185,39 @@ class DrawingApp:
             pts = block_arrow_geom(x1, y1, x2, y2, self.line_width, both,
                                    self.block_thickness)
             flat = [c for pt in pts for c in pt]
-            return self.canvas.create_polygon(*flat, outline=cc, fill="",
+            return draw(self.canvas.create_polygon, *flat, outline=cc, fill="",
                                               width=self.line_width, dash=(4, 4))
         elif self.current_tool == "rectangle":
-            return self.canvas.create_rectangle(x1, y1, x2, y2, outline=cc,
+            return draw(self.canvas.create_rectangle, x1, y1, x2, y2, outline=cc,
                                                 width=self.line_width, dash=(4, 4))
         elif self.current_tool == "square":
             size = max(abs(x2 - x1), abs(y2 - y1))
             x2 = x1 + size if x2 > x1 else x1 - size
             y2 = y1 + size if y2 > y1 else y1 - size
-            return self.canvas.create_rectangle(x1, y1, x2, y2, outline=cc,
+            return draw(self.canvas.create_rectangle, x1, y1, x2, y2, outline=cc,
                                                 width=self.line_width, dash=(4, 4))
         elif self.current_tool == "circle":
             r = math.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
-            return self.canvas.create_oval(x1 - r, y1 - r, x1 + r, y1 + r,
+            return draw(self.canvas.create_oval, x1 - r, y1 - r, x1 + r, y1 + r,
                                            outline=cc, width=self.line_width, dash=(4, 4))
         elif self.current_tool == "ellipse":
-            return self.canvas.create_oval(x1, y1, x2, y2, outline=cc,
+            return draw(self.canvas.create_oval, x1, y1, x2, y2, outline=cc,
                                            width=self.line_width, dash=(4, 4))
         elif self.current_tool == "mux":
             inset = min(20, abs(y2 - y1) * 0.18)
-            return self.canvas.create_polygon(
+            return draw(self.canvas.create_polygon,
                 x1, y1, x1, y2, x2, y2 - inset, x2, y1 + inset,
                 outline=cc, fill="", width=self.line_width, dash=(4, 4))
         elif self.current_tool in ("register", "adder"):
-            return self.canvas.create_rectangle(x1, y1, x2, y2, outline=cc,
+            return draw(self.canvas.create_rectangle, x1, y1, x2, y2, outline=cc,
                                                 width=self.line_width, dash=(4, 4))
         elif self.current_tool == "triangle":
             cx = (x1 + x2) / 2
-            return self.canvas.create_polygon(cx, y1, x1, y2, x2, y2, outline=cc,
+            return draw(self.canvas.create_polygon, cx, y1, x1, y2, x2, y2, outline=cc,
                                               fill="", width=self.line_width, dash=(4, 4))
         elif self.current_tool in ("connector", "connector_on"):
             r = 17
-            return self.canvas.create_oval(x1 - r, y1 - r, x1 + r, y1 + r,
+            return draw(self.canvas.create_oval, x1 - r, y1 - r, x1 + r, y1 + r,
                                            outline=cc,
                                            width=self.line_width, dash=(4, 4))
         return None
@@ -2060,6 +2319,7 @@ class DrawingApp:
         items = self.canvas.find_overlapping(x - 5, y - 5, x + 5, y + 5)
         for item in reversed(items):
             if "shape" in self.canvas.gettags(item):
+                item = self.viewport_images.hit_target(item)
                 for shape in self.canvas_manager.shapes:
                     if shape.canvas_id == item:
                         self.canvas_manager.selected_shape = shape
@@ -2123,7 +2383,8 @@ class DrawingApp:
     def _update_marquee(self, x, y):
         x0, y0 = self.marquee_start
         if self.marquee_rect is not None:
-            self.canvas.delete(self.marquee_rect)
+            self.canvas.coords(self.marquee_rect, x0, y0, x, y)
+            return
         self.marquee_rect = self.canvas.create_rectangle(
             x0, y0, x, y, outline="#2e8b57", dash=(4, 3), width=1,
             fill="", tags="marquee")
@@ -2203,9 +2464,12 @@ class DrawingApp:
     def _polyline_intersects_rect(self, shape, rx1, ry1, rx2, ry2):
         """True if any segment of a wire's actual routed path (waypoints in
         order, or straight x1,y1-x2,y2 if none) crosses the marquee rect."""
-        pts = [(shape.x1, shape.y1)]
-        pts.extend((wp[0], wp[1]) for wp in (getattr(shape, 'waypoints', None) or []))
-        pts.append((shape.x2, shape.y2))
+        coords = self.canvas.coords(shape.canvas_id) if shape.canvas_id and shape.shape_type in (
+            "ortho_line", "ortho_arrow") else ()
+        if coords:
+            pts = list(zip(coords[::2], coords[1::2]))
+        else:
+            pts = [(shape.x1, shape.y1), *(shape.waypoints or ()), (shape.x2, shape.y2)]
         for i in range(len(pts) - 1):
             (ax, ay), (bx, by) = pts[i], pts[i + 1]
             if self._seg_intersects_rect(ax, ay, bx, by, rx1, ry1, rx2, ry2):
@@ -2215,6 +2479,8 @@ class DrawingApp:
     def _shape_bounds(self, shape):
         """Axis-aligned bounds (x1, y1, x2, y2) of a shape in canvas coords,
         preferring the rendered bbox so text and glyphs are covered."""
+        if shape.shape_type == "image":
+            return shape.get_bounds()
         bbox = None
         if getattr(shape, 'canvas_id', None):
             try:
@@ -2247,7 +2513,8 @@ class DrawingApp:
             return
         cm = self.canvas_manager
         sel = cm.selected_shapes
-        sel_ids = {s.shape_id for s in sel}
+        by_id = {s.shape_id: s for s in sel}
+        sel_ids = set(by_id)
 
         for s in sel:
             if s.shape_type in LINE_TYPES:
@@ -2265,23 +2532,41 @@ class DrawingApp:
                 for wp in (s.waypoints or []):
                     wp[0] += dx;  wp[1] += dy
 
+        # Grid-aligned pin anchors can round differently after translation.
+        # Correct only the endpoints and keep the group's translated bends.
+        for wire in sel:
+            if wire.shape_type in LINE_TYPES:
+                for conn in wire.connections:
+                    target = by_id.get(conn.get("target_id"))
+                    name = conn.get("port_name")
+                    if target is not None and name:
+                        px, py = cm.get_connection_point(target, wire, conn["endpoint"])
+                        if conn["endpoint"] == "start":
+                            wire.x1, wire.y1 = px, py
+                        else:
+                            wire.x2, wire.y2 = px, py
+
         # Re-pin EXTERNAL wires attached to any moved block (a wire outside
         # the group that's pinned to a block we just moved must follow it).
         # In-group wires are excluded via skip_ids: they were already
         # translated as a rigid unit above, so they must NOT be wiped and
         # rerouted from scratch here (that discarded the group's relative
         # layout and let the auto-router restagger from nothing).
-        for s in sel:
-            if s.shape_type not in LINE_TYPES:
-                cm.update_connected_lines(s, skip_ids=sel_ids)
+        attached_changed = cm.update_wires_for_blocks(
+            (s for s in sel if s.shape_type not in LINE_TYPES), skip_ids=sel_ids)
 
         # Repaint the group and its highlight from the new geometry.
-        for s in sel:
-            cm.redraw_shape(s)
-        cm.redraw_junctions()
+        with cm.routing_batch():
+            for s in sel:
+                if s.shape_type in LINE_TYPES:
+                    cm.update_wire_geometry(s)
+                else:
+                    cm.move_block_items(s, dx, dy)
+        if attached_changed or any(s.shape_type in LINE_TYPES for s in sel):
+            cm.defer_junctions()
         cm.draw_group_highlight()
 
-    def draw_ortho_handles(self, shape):
+    def draw_ortho_handles(self, shape, *, update=False):
         """Draw draggable handles at every point of an ortho line."""
         hs = 6
         all_pts = [[shape.x1, shape.y1]] + (shape.waypoints or []) + [[shape.x2, shape.y2]]
@@ -2292,21 +2577,24 @@ class DrawingApp:
                 tag, fill, outline = "ortho_end_handle", "red", "darkred"
             else:
                 tag, fill, outline = f"ortho_wp_{i - 1}_handle", "#4488FF", "darkblue"
-            self.canvas.create_oval(
-                px - hs, py - hs, px + hs, py + hs,
-                fill=fill, outline=outline, width=2,
-                tags=("endpoint_handle", tag)
-            )
+            coords = (px - hs, py - hs, px + hs, py + hs)
+            if update:
+                self.canvas.coords(tag, *coords)
+            else:
+                self.canvas.create_oval(*coords, fill=fill, outline=outline, width=2,
+                                        tags=("endpoint_handle", tag))
         # Orange square at the midpoint of every segment BETWEEN two waypoints —
         # drag it to slide that whole mid-segment as a unit.
         for k in range(1, len(all_pts) - 2):
             mx = (all_pts[k][0] + all_pts[k + 1][0]) / 2
             my = (all_pts[k][1] + all_pts[k + 1][1]) / 2
-            self.canvas.create_rectangle(
-                mx - hs, my - hs, mx + hs, my + hs,
-                fill="orange", outline="#cc7700", width=2,
-                tags=("endpoint_handle", f"ortho_seg_{k - 1}_handle")
-            )
+            coords = (mx - hs, my - hs, mx + hs, my + hs)
+            tag = f"ortho_seg_{k - 1}_handle"
+            if update:
+                self.canvas.coords(tag, *coords)
+            else:
+                self.canvas.create_rectangle(*coords, fill="orange", outline="#cc7700",
+                                             width=2, tags=("endpoint_handle", tag))
 
     def draw_endpoint_handles(self, shape):
         """Draw handles on straight line/arrow endpoints."""
@@ -2320,7 +2608,7 @@ class DrawingApp:
                                  fill="red", outline="darkred", width=2,
                                  tags=("endpoint_handle", "end_handle"))
 
-    def draw_resize_handles(self, shape):
+    def draw_resize_handles(self, shape, *, update=False):
         if shape.shape_type in LINE_TYPES or shape.shape_type == "text":
             return
         hs = 5
@@ -2328,9 +2616,13 @@ class DrawingApp:
         if x1 > x2: x1, x2 = x2, x1
         if y1 > y2: y1, y2 = y2, y1
         for hid, (hx, hy) in {'nw': (x1,y1), 'ne': (x2,y1), 'sw': (x1,y2), 'se': (x2,y2)}.items():
-            self.canvas.create_rectangle(hx - hs, hy - hs, hx + hs, hy + hs,
-                                          fill="white", outline="blue", width=2,
-                                          tags=("resize_handle", f"{hid}_handle"))
+            coords = (hx - hs, hy - hs, hx + hs, hy + hs)
+            tag = f"{hid}_handle"
+            if update:
+                self.canvas.coords(tag, *coords)
+            else:
+                self.canvas.create_rectangle(*coords, fill="white", outline="blue",
+                                             width=2, tags=("resize_handle", tag))
 
     # ------------------------------------------------------------------
     # Delete / deselect
@@ -2432,14 +2724,18 @@ class DrawingApp:
         """Draw grid sized to the ACTIVE SHEET's page dimensions (not the
         viewport), so the grid covers the real page regardless of window
         size or scroll position."""
-        self.canvas.delete("grid")
-        if not self.grid_enabled:
-            return
         sheet = self.canvas_manager.sheets[self.canvas_manager.active_sheet]
         w = sheet.get('width', 1700)
         h = sheet.get('height', 1100)
         sp = self.grid_spacing
         dark = self.theme == "dark"
+        key = (self.grid_enabled, self.grid_type, w, h, sp, dark, self.canvas.zoom)
+        if self._grid_key == key:
+            return
+        self.canvas.delete("grid")
+        self._grid_key = key
+        if not self.grid_enabled:
+            return
         line_col = "#3a3a3a" if dark else "#E0E0E0"
         dot_col = "#4a4a4a" if dark else "#B0B0B0"
         if self.grid_type == "lines":
@@ -2448,12 +2744,41 @@ class DrawingApp:
             for y in range(0, h, sp):
                 self.canvas.create_line(0, y, w, y, fill=line_col, tags="grid", state='disabled')
         else:
-            for x in range(0, w, sp):
-                for y in range(0, h, sp):
-                    self.canvas.create_oval(x-1, y-1, x+1, y+1,
-                                            fill=dot_col, outline="", tags="grid", state='disabled')
+            self._draw_dot_grid(w, h, sp, dot_col)
         self.canvas.tag_lower("grid")
         self.canvas.tag_raise("grid", "page")
+
+    def _draw_dot_grid(self, width, height, spacing, color):
+        """Repeat a shared transparent bitmap strip along the grid rows."""
+        zoom = self.canvas.zoom
+        radius = max(0.5, zoom)
+        top = round(-radius)
+        thickness = max(1, round(2 * radius))
+        # Bound bitmap widths for large or zoomed sheets.
+        columns = max(1, int(2048 / (spacing * zoom)))
+        for first in range(0, width, columns * spacing):
+            centers = [round(x * zoom) for x in
+                       range(first, min(width, first + columns * spacing), spacing)]
+            left = centers[0] + top
+            bitmap_width = centers[-1] + top + thickness - left
+            stride = (bitmap_width + 7) // 8
+            bits = bytearray(stride * thickness)
+            for row in range(thickness):
+                dy = row + 0.5 - thickness / 2
+                for col in range(thickness):
+                    dx = col + 0.5 - thickness / 2
+                    if dx * dx + dy * dy <= radius * radius:
+                        for center in centers:
+                            x = center - centers[0] + col
+                            bits[row * stride + x // 8] |= 1 << (x % 8)
+            pixels = ",".join(f"0x{value:02x}" for value in bits)
+            bitmap = tk.BitmapImage(
+                master=self.canvas, foreground=color, data=(
+                    f"#define grid_width {bitmap_width}\n#define grid_height {thickness}\n"
+                    f"static unsigned char grid_bits[] = {{ {pixels} }};"))
+            for y in range(0, height, spacing):
+                self.canvas.place_photo(left, round(y * zoom) + top, bitmap,
+                                        tags="grid", state="disabled")
 
     def snap_point(self, x, y):
         if not self.snap_to_grid:
@@ -2462,12 +2787,11 @@ class DrawingApp:
         return round(x / sp) * sp, round(y / sp) * sp
 
     def on_canvas_resize(self, event):
-        """Page/grid are sized from the sheet, not the viewport, so a window
-        resize doesn't need to redraw them — keep the size-change tracker
-        only in case future code needs to react to viewport changes."""
+        """Resize the pasteboard margin without redrawing the page or grid."""
         new_size = (event.width, event.height)
         if new_size != self.last_canvas_size:
             self.last_canvas_size = new_size
+            self.update_scrollregion()
 
     # ------------------------------------------------------------------
     # Sheet size (page dimensions)
@@ -2478,10 +2802,11 @@ class DrawingApp:
         sheet = self.canvas_manager.sheets[self.canvas_manager.active_sheet]
         w = sheet.get('width', 1700)
         h = sheet.get('height', 1100)
-        margin = 60   # let the page breathe a bit past its own edges
         z = getattr(self.canvas, 'zoom', 1.0)
-        self.canvas.config(scrollregion=(-margin, -margin,
-                                         w * z + margin, h * z + margin))
+        # Leave room on both axes even when the whole sheet fits.
+        mx = max(60, self.canvas.winfo_width())
+        my = max(60, self.canvas.winfo_height())
+        self.canvas.config(scrollregion=(-mx, -my, w * z + mx, h * z + my))
 
     # ------------------------------------------------------------------
     # Zoom (view-only; all shape data stays in world coordinates)
@@ -2493,14 +2818,18 @@ class DrawingApp:
     def zoom_repaint(self):
         """Repaint the live sheet at the current zoom. Pure view refresh:
         does not touch shape data, connections, or routing."""
+        self._finish_wheel()
         cm = self.canvas_manager
         cm._clear_canvas_items()
+        self._clear_ortho_preview()
+        self._resizing_image = None
+        self._image_resize_outline = None
         self.update_scrollregion()
         self.draw_page_boundary()
         self.draw_grid()
-        for s in cm.shapes:
-            cm.draw_shape(s)
-        cm.redraw_junctions()
+        # The grid can be reused across a repaint with unchanged scale.
+        self.canvas.tag_raise("grid", "page")
+        cm.draw_shapes()
         cm.draw_title_block()
         self._reapply_selection_highlight()
 
@@ -2542,34 +2871,146 @@ class DrawingApp:
         except (ValueError, AttributeError):
             return None
 
-    def set_zoom(self, z, focus=None):
+    def _move_view_origin(self, x, y):
+        region = self._scrollregion()
+        if region:
+            x1, y1, x2, y2 = region
+            inset = self._canvas_inset
+            self.canvas.xview_moveto((x + inset - x1) / (x2 - x1))
+            self.canvas.yview_moveto((y + inset - y1) / (y2 - y1))
+
+    def _scroll_notice(self, scrollbar, *args):
+        scrollbar.set(*args)
+        if not self._wheel_active and self._raster_scroll is None:
+            self._raster_scroll = self.canvas.after_idle(self._refresh_scrolled_images)
+
+    def _refresh_scrolled_images(self):
+        self._raster_scroll = None
+        if not self._wheel_active:
+            self.viewport_images.refresh(interactive=self._pan_button is not None)
+
+    def _scroll_view(self, command, *args):
+        self._finish_wheel()
+        command(*args)
+
+    def set_zoom(self, z, focus=None, *, origin=None, interactive=False):
         """Set the view zoom (clamped) and repaint. focus=(wx, wy, vx, vy)
         keeps world point (wx, wy) under viewport pixel (vx, vy) — used for
         zoom-to-cursor and zoom-about-center."""
+        if not interactive:
+            self._finish_wheel()
         z = max(self.MIN_ZOOM, min(self.MAX_ZOOM, z))
-        if abs(z - self.canvas.zoom) < 1e-9:
+        changed = abs(z - self.canvas.zoom) >= 1e-9
+        if not changed and origin is None:
             return
-        self.canvas.zoom = z
-        self.zoom_repaint()
+        if changed:
+            self.canvas.rescale(z, interactive=interactive)
+            self.update_scrollregion()
         if focus:
             wx, wy, vx, vy = focus
-            sr = self._scrollregion()
-            if sr:
-                x1, y1, x2, y2 = sr
-                sw, sh = (x2 - x1), (y2 - y1)
-                if sw > 0:
-                    self.canvas.xview_moveto((wx * z - vx - x1) / sw)
-                if sh > 0:
-                    self.canvas.yview_moveto((wy * z - vy - y1) / sh)
+            origin = (wx * z - vx, wy * z - vy)
+        if origin is not None:
+            self._move_view_origin(*origin)
+        if not interactive or not self._zoom_grid_hidden:
+            self.draw_grid()
+        if interactive:
+            hide_labels = z < .55 or self._wire_preview is not None
+            if hide_labels != self._pin_labels_hidden:
+                self.canvas.itemconfigure("port_label", state="hidden" if hide_labels else "normal")
+                self._pin_labels_hidden = hide_labels
+        if self._wire_preview is not None:
+            self._wire_preview.draw()
+        self.viewport_images.refresh(interactive)
         self.status_bar.config(text=f"Zoom: {int(round(z * 100))}%")
 
+    def _confine_zoom_origin(self, x, y, zoom):
+        """Apply the canvas scroll limits to each coalesced cursor transform."""
+        width, height = self.last_canvas_size
+        sheet = self.canvas_manager.sheets[self.canvas_manager.active_sheet]
+        mx, my = max(60, width), max(60, height)
+        inset = self._canvas_inset
+        return (max(-mx - inset, min(x, sheet["width"] * zoom + mx - width + inset)),
+                max(-my - inset, min(y, sheet["height"] * zoom + my - height + inset)))
+
     def zoom_at_cursor(self, event, factor):
-        wx = self.canvas.canvasx(event.x)
-        wy = self.canvas.canvasy(event.y)
-        self.set_zoom(self.canvas.zoom * factor,
-                      focus=(wx, wy, event.x, event.y))
+        if self._pan_button is not None:
+            return "break"
+        if self._wheel_target is None:
+            self.viewport_images.interrupt()
+            z = self.canvas.zoom
+            x = self.canvas.canvasx(0) * z
+            y = self.canvas.canvasy(0) * z
+            if self._wheel_origin is not None:
+                ideal_x, ideal_y = self._wheel_origin
+                if abs(x - ideal_x) <= 1 and abs(y - ideal_y) <= 1:
+                    x, y = ideal_x, ideal_y
+        else:
+            z, x, y, _ = self._wheel_target
+        target = max(self.MIN_ZOOM, min(self.MAX_ZOOM, z * factor))
+        ratio = target / z
+        x = (x + event.x) * ratio - event.x
+        y = (y + event.y) * ratio - event.y
+        x, y = self._confine_zoom_origin(x, y, target)
+        self._wheel_target = (target, x, y, event)
+        if self._wheel_frame is None:
+            self._wheel_frame = self.canvas.after(8, self._apply_wheel)
+        if self._wheel_debounce is not None:
+            self.canvas.after_cancel(self._wheel_debounce)
+        self._wheel_debounce = self.canvas.after(125, self._finish_wheel)
+        return "break"
+
+    def _apply_wheel(self):
+        self._wheel_frame = None
+        target, self._wheel_target = self._wheel_target, None
+        if target is None:
+            return
+        z, x, y, event = target
+        old_zoom = self.canvas.zoom
+        if abs(z - old_zoom) < 1e-9 and (
+                abs(x - self.canvas.canvasx(0) * old_zoom) < .5
+                and abs(y - self.canvas.canvasy(0) * old_zoom) < .5):
+            return
+        if not self._wheel_active:
+            self._wheel_active = True
+            if not self._left_drawing or self.ortho_in_progress:
+                self._wire_preview = WirePreview.build(self)
+            if self._wire_preview is not None or len(self.canvas_manager.shapes) >= 100 or z >= 2:
+                self._zoom_grid_hidden = True
+                self.canvas.itemconfigure("grid", state="hidden")
+        self.set_zoom(z, origin=(x, y), interactive=True)
+        self._wheel_origin = (x, y)
+        self.on_mouse_move(event)
+
+    def _finish_wheel(self):
+        pending = self._wheel_debounce is not None
+        if self._wheel_debounce is not None:
+            self.canvas.after_cancel(self._wheel_debounce)
+            self._wheel_debounce = None
+        if self._wheel_frame is not None:
+            self.canvas.after_cancel(self._wheel_frame)
+            self._apply_wheel()
+        if not self._wheel_active:
+            if pending:
+                self.viewport_images.refresh()
+            return
+        self._wheel_active = False
+        self._wheel_origin = None
+        if self._wire_preview is not None:
+            self._wire_preview.close()
+            self._wire_preview = None
+        self.canvas.apply_zoom_styles()
+        self.canvas.prune_zoom_styles()
+        if self._zoom_grid_hidden:
+            self._zoom_grid_hidden = False
+            self.draw_grid()
+            self.canvas.itemconfigure("grid", state="disabled")
+        if self._pin_labels_hidden:
+            self._pin_labels_hidden = False
+            self.canvas.itemconfigure("port_label", state="normal")
+        self.viewport_images.refresh()
 
     def _zoom_center(self, factor):
+        self._finish_wheel()
         vx = self.canvas.winfo_width() / 2
         vy = self.canvas.winfo_height() / 2
         wx = self.canvas.canvasx(vx)
@@ -2586,6 +3027,7 @@ class DrawingApp:
         self._zoom_center(1.0 / self.canvas.zoom if self.canvas.zoom else 1.0)
 
     def zoom_fit(self):
+        self._finish_wheel()
         sheet = self.canvas_manager.sheets[self.canvas_manager.active_sheet]
         w = sheet.get('width', 1700)
         h = sheet.get('height', 1100)
@@ -2596,14 +3038,15 @@ class DrawingApp:
         pad = 40
         z = max(self.MIN_ZOOM, min(self.MAX_ZOOM,
                                    min((vw - pad) / w, (vh - pad) / h)))
-        self.canvas.zoom = z
-        self.zoom_repaint()
-        self.canvas.xview_moveto(0.0)
-        self.canvas.yview_moveto(0.0)
+        self.set_zoom(z)
+        self._move_view_origin((w * z - vw) / 2, (h * z - vh) / 2)
         self.status_bar.config(text=f"Zoom: {int(round(z * 100))}% (fit)")
 
-    def _on_ctrl_wheel(self, event):
-        self.zoom_at_cursor(event, 1.1 if event.delta > 0 else 1 / 1.1)
+    def _on_mouse_wheel(self, event):
+        if event.delta:
+            steps = event.delta / self._wheel_delta_unit if self._wheel_delta_unit else (
+                1 if event.delta > 0 else -1)
+            return self.zoom_at_cursor(event, 1.1 ** steps)
         return "break"
 
     def draw_page_boundary(self):

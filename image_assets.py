@@ -26,9 +26,30 @@ def _decode_image(data):
         return raster.convert("RGBA")
 
 
-def render_image(shape, scale=1.0):
+@lru_cache(maxsize=4)
+def _preview_source(data):
+    raster = _decode_image(data)
+    reduction = max(raster.size) // 1024
+    return raster.reduce(reduction) if reduction > 1 else raster
+
+
+def resize_asset(data, size):
+    """Render embedded data at exact pixel dimensions without touching Tk."""
     from PIL import Image
 
+    raster = _decode_image(data)
+    return raster if raster.size == size else raster.resize(size, Image.Resampling.LANCZOS)
+
+
+_small_raster = lru_cache(maxsize=16)(resize_asset)
+
+
+def render_image(shape, scale=1.0, *, preview=False):
     x1, y1, x2, y2 = shape.get_bounds()
     size = (max(1, round((x2 - x1) * scale)), max(1, round((y2 - y1) * scale)))
-    return _decode_image(shape.image_data).resize(size, Image.Resampling.LANCZOS)
+    if preview:
+        from PIL import Image
+
+        return _preview_source(shape.image_data).resize(size, Image.Resampling.BILINEAR)
+    renderer = _small_raster if size[0] * size[1] <= 262144 else resize_asset
+    return renderer(shape.image_data, size)

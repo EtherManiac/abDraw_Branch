@@ -121,6 +121,9 @@ python main.py
 
 ### General
 
+- Pan with **middle mouse drag** or **Space + left mouse drag**, including while
+  placing a wire. The **mouse wheel** zooms around the pointer. Scrollbars
+  remain available.
 - Pick a tool from the toolbar, then draw on the canvas. **Select** moves and edits
   existing shapes; drag a wire endpoint onto a pin to connect it.
 - **Fill** applies to the selected shape and becomes the default for new shapes.

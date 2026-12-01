@@ -73,10 +73,49 @@ import tkinter as tk
 import math
 import datetime
 import copy as _copy
+from collections import defaultdict
+from contextlib import contextmanager
+from heapq import merge
 from shapes import Shape, Connection, PORT_OUTWARD, port_lead_length
 
 # All shape types that behave as connectable line segments
 LINE_TYPES = ("line", "arrow", "ortho_line", "ortho_arrow", "block_arrow")
+
+
+class SegmentIndex:
+    """Spatial candidates for the existing exact endpoint-on-segment test."""
+
+    cell_size = 64
+    tolerance = 2.5
+
+    def __init__(self, polylines):
+        self.cells = defaultdict(list)
+        self.large = []
+        for shape_id, points in polylines.items():
+            for index, (a, b) in enumerate(zip(points, points[1:])):
+                x1, y1 = self._cell(min(a[0], b[0]) - self.tolerance,
+                                    min(a[1], b[1]) - self.tolerance)
+                x2, y2 = self._cell(max(a[0], b[0]) + self.tolerance,
+                                    max(a[1], b[1]) + self.tolerance)
+                entry = (shape_id, index, a, b)
+                if (x2 - x1 + 1) * (y2 - y1 + 1) > 256:
+                    self.large.append(entry)
+                else:
+                    for x in range(x1, x2 + 1):
+                        for y in range(y1, y2 + 1):
+                            self.cells[x, y].append(entry)
+        # Netlist resolution uses the first matching wire in sheet order.
+        self.order = {shape_id: i for i, shape_id in enumerate(polylines)}
+
+    @classmethod
+    def _cell(cls, x, y):
+        return (math.floor(x / cls.cell_size), math.floor(y / cls.cell_size))
+
+    def near(self, point):
+        local = self.cells.get(self._cell(*point), ())
+        if not self.large:
+            return local
+        return merge(local, self.large, key=lambda entry: (self.order[entry[0]], entry[1]))
 
 
 def block_arrow_geom(x1, y1, x2, y2, width, both=False, thickness=None):
@@ -176,6 +215,10 @@ class CanvasManager:
         self.snap_distance = 15
         self.last_snap_port = None  # port name from the most recent get_snap_point
         self._route_state = {}  # hysteresis memory: route-decision key -> bool
+        self._routing_lookup = None
+        self._junction_items = {}
+        self.junctions_pending = False
+        self._group_highlights = {}
 
         # Multi-sheet "drawing package". self.shapes / self.next_shape_id are
         # the LIVE active sheet; the other sheets live serialized in self.sheets
@@ -191,6 +234,7 @@ class CanvasManager:
     # ------------------------------------------------------------------
 
     def record_state(self):
+        self.app._finish_wheel()
         state = {
             'shapes': [s.to_dict() for s in self.shapes],
             'next_id': self.next_shape_id
@@ -220,10 +264,11 @@ class CanvasManager:
     def restore_state(self, state):
         self.clear_all(record_undo=False)
         self.next_shape_id = state['next_id']
-        for shape_data in state['shapes']:
-            self.add_shape(Shape.from_dict(shape_data), record_undo=False)
-        self.rebuild_connections()
-        self.redraw_junctions()
+        self.shapes = [Shape.from_dict(shape_data) for shape_data in state['shapes']]
+        for shape in self.shapes:
+            self._assign_shape_id(shape)
+        self.rebuild_connections(repaint=False)
+        self.draw_shapes()
 
     # ------------------------------------------------------------------
     # Orthogonal path computation
@@ -299,6 +344,43 @@ class CanvasManager:
                     (target.port_anchor(pp['name'])))
         return (p.get('side', 'L'), p['name'], target.port_anchor(p['name']))
 
+    @contextmanager
+    def routing_batch(self):
+        """Share connectivity and channel ranks while routing stable geometry."""
+        if self._routing_lookup is not None:
+            yield
+            return
+        by_id = {shape.shape_id: shape for shape in self.shapes}
+        attached = defaultdict(list)
+        for shape in self.shapes:
+            if shape.shape_type in LINE_TYPES:
+                for conn in shape.connections:
+                    attached[conn.get("target_id")].append((shape, conn.get("endpoint")))
+        self._routing_lookup = (by_id, attached, {})
+        try:
+            yield
+        finally:
+            self._routing_lookup = None
+
+    def _routing_target(self, shape_id):
+        if self._routing_lookup is not None:
+            return self._routing_lookup[0].get(shape_id)
+        return next((s for s in self.shapes if s.shape_id == shape_id), None)
+
+    @contextmanager
+    def sheet_geometry(self, shapes):
+        """Use the supplied sheet for an off-screen render and its routing."""
+        live_shapes = self.shapes
+        live_route_state = self._route_state
+        self.shapes = shapes
+        self._route_state = live_route_state.copy() if shapes is live_shapes else {}
+        try:
+            with self.routing_batch():
+                yield
+        finally:
+            self.shapes = live_shapes
+            self._route_state = live_route_state
+
     def _side_channel(self, target, side, wire_id, endpoint):
         """This wire-endpoint's rank among ALL wires bound to ``side`` of
         ``target``, the count, and a side-wide directional bias.
@@ -308,32 +390,32 @@ class CanvasManager:
         overlap. Bias is the summed (source - pin) offset along the side axis;
         its sign sets the fan order once for the whole side.
         """
-        lr = side in ('L', 'R')
-        entries = []   # (pin_coord, wire_id, endpoint, delta)
-        for s in self.shapes:
-            if s.shape_type not in LINE_TYPES:
-                continue
-            for ep in ('start', 'end'):
-                conn = next((c for c in s.connections
-                             if c.get('endpoint') == ep
-                             and c.get('target_id') == target.shape_id), None)
-                if not conn:
-                    continue
+        with self.routing_batch():
+            _, attached, channels = self._routing_lookup
+            key = (target.shape_id, side)
+            if key not in channels:
+                channels[key] = self._rank_channels(target, side, attached.get(target.shape_id, ()))
+            ranks, bias = channels[key]
+            return ranks.get((wire_id, endpoint), 0), len(ranks), bias
+
+    def _rank_channels(self, target, side, attached):
+        axis = 1 if side in ("L", "R") else 0
+        entries = []
+        seen = set()
+        for s, ep in attached:
+            key = (s.shape_id, ep)
+            if ep in ("start", "end") and key not in seen:
+                seen.add(key)
                 res = self._resolve_pin(target, s, ep)
                 if not res or res[0] != side:
                     continue
-                ax, ay = res[2]
+                anchor = res[2][axis]
                 wps = s.waypoints or []
                 far = (wps[0] if wps else [s.x2, s.y2]) if ep == 'start' \
                     else (wps[-1] if wps else [s.x1, s.y1])
-                delta = (far[1] - ay) if lr else (far[0] - ax)
-                entries.append(((ay if lr else ax), s.shape_id, ep, delta))
+                entries.append((anchor, s.shape_id, ep, far[axis] - anchor))
         entries.sort(key=lambda e: (e[0], e[1], e[2]))
-        m = len(entries)
-        idx = next((i for i, e in enumerate(entries)
-                    if e[1] == wire_id and e[2] == endpoint), 0)
-        side_bias = sum(e[3] for e in entries)
-        return idx, m, side_bias
+        return {(s, ep): i for i, (_, s, ep, _) in enumerate(entries)}, sum(e[3] for e in entries)
 
     def _approach_point(self, line_shape, endpoint):
         """A staggered turn point just ahead of a connected pin.
@@ -348,8 +430,7 @@ class CanvasManager:
                      and c.get('target_id') is not None), None)
         if not conn:
             return None
-        target = next((s for s in self.shapes
-                       if s.shape_id == conn['target_id']), None)
+        target = self._routing_target(conn['target_id'])
         if target is None:
             return None
         # An off-page connector is a plain terminal — no staggered approach.
@@ -439,8 +520,7 @@ class CanvasManager:
                      and c.get('target_id') is not None), None)
         if not conn:
             return False
-        target = next((s for s in self.shapes
-                       if s.shape_id == conn['target_id']), None)
+        target = self._routing_target(conn['target_id'])
         if target is None or target.shape_type in ('connector', 'connector_on'):
             return False
         return bool(getattr(target, 'ports', None))
@@ -495,13 +575,16 @@ class CanvasManager:
     def add_shape(self, shape, record_undo=True):
         if record_undo:
             self.record_state()
-        if shape.shape_id == 0:
-            shape.shape_id = self.next_shape_id
-            self.next_shape_id += 1
+        self._assign_shape_id(shape)
         self.draw_shape(shape)
         self.shapes.append(shape)
         if record_undo:
             self.redraw_junctions()
+
+    def _assign_shape_id(self, shape):
+        if shape.shape_id == 0:
+            shape.shape_id = self.next_shape_id
+            self.next_shape_id += 1
 
     def wire_arrow(self, shape):
         """Tk arrow constant for a wire, honoring an explicit arrow_ends
@@ -515,8 +598,14 @@ class CanvasManager:
             return tk.BOTH
         return tk.LAST if shape.shape_type in ("arrow", "ortho_arrow") else tk.NONE
 
-    def draw_shape(self, shape):
+    def draw_shape(self, shape, *, retain_body=False, defer_raster=False):
         canvas = self.app.canvas
+
+        def body(create, *coords, **style):
+            if retain_body and shape.canvas_id is not None:
+                canvas.coords(shape.canvas_id, *coords)
+                return shape.canvas_id
+            return create(*coords, **style)
 
         # Buses render as a thicker line with a larger arrowhead.
         is_bus = getattr(shape, "bus", False)
@@ -525,11 +614,8 @@ class CanvasManager:
         dash = dash_tuple(shape)
 
         if shape.shape_type == "image":
-            from image_assets import render_image
-
-            x, y, _, _ = shape.get_bounds()
-            shape.canvas_id = canvas.create_raster(x, y, render_image(shape, canvas.zoom),
-                                                   tags="shape")
+            if not defer_raster:
+                self.update_image_raster(shape, create=not retain_body, preview=retain_body)
         elif shape.shape_type in ("line", "arrow"):
             shape.canvas_id = canvas.create_line(
                 shape.x1, shape.y1, shape.x2, shape.y2,
@@ -538,17 +624,7 @@ class CanvasManager:
             )
 
         elif shape.shape_type in ("ortho_line", "ortho_arrow"):
-            all_pts = self.ortho_points(shape)
-            path = self.ortho_path(all_pts, shape.routing)
-            # Drop consecutive duplicate points so a zero-length final segment
-            # never hides the arrowhead (e.g. a straight wire off an output pin).
-            dedup = [path[0]]
-            for p in path[1:]:
-                if abs(p[0] - dedup[-1][0]) > 0.01 or abs(p[1] - dedup[-1][1]) > 0.01:
-                    dedup.append(p)
-            if len(dedup) < 2:
-                dedup.append(list(dedup[-1]))
-            flat = [c for pt in dedup for c in pt]
+            flat = self.wire_canvas_coords(shape)
             kw = dict(fill=self.ink(shape.color), width=lw, dash=dash,
                       tags="shape", joinstyle=tk.MITER,
                       arrow=self.wire_arrow(shape), arrowshape=arsh)
@@ -567,12 +643,12 @@ class CanvasManager:
             if r > 0 and shape.shape_type in ("rectangle", "square"):
                 pts = rounded_rect_points(shape.x1, shape.y1, shape.x2, shape.y2, r)
                 flat = [c for pt in pts for c in pt]
-                shape.canvas_id = canvas.create_polygon(
+                shape.canvas_id = body(canvas.create_polygon,
                     *flat, outline=self.ink(shape.color), width=shape.width,
                     fill=shape.fill_color or "", tags="shape", joinstyle=tk.ROUND
                 )
             else:
-                shape.canvas_id = canvas.create_rectangle(
+                shape.canvas_id = body(canvas.create_rectangle,
                     shape.x1, shape.y1, shape.x2, shape.y2,
                     outline=self.ink(shape.color), width=shape.width,
                     fill=shape.fill_color or "", tags="shape"
@@ -580,20 +656,20 @@ class CanvasManager:
         elif shape.shape_type == "mux":
             x1, y1, x2, y2 = shape.x1, shape.y1, shape.x2, shape.y2
             inset = min(20, abs(y2 - y1) * 0.18)
-            shape.canvas_id = canvas.create_polygon(
+            shape.canvas_id = body(canvas.create_polygon,
                 x1, y1, x1, y2, x2, y2 - inset, x2, y1 + inset,
                 outline=self.ink(shape.color), width=shape.width,
                 fill=shape.fill_color or "", tags="shape"
             )
         elif shape.shape_type in ["circle", "ellipse"]:
-            shape.canvas_id = canvas.create_oval(
+            shape.canvas_id = body(canvas.create_oval,
                 shape.x1, shape.y1, shape.x2, shape.y2,
                 outline=self.ink(shape.color), width=shape.width,
                 fill=shape.fill_color or "", tags="shape"
             )
         elif shape.shape_type == "triangle":
             cx = (shape.x1 + shape.x2) / 2
-            shape.canvas_id = canvas.create_polygon(
+            shape.canvas_id = body(canvas.create_polygon,
                 cx, shape.y1, shape.x1, shape.y2, shape.x2, shape.y2,
                 outline=self.ink(shape.color), fill=shape.fill_color or "",
                 width=shape.width, tags="shape"
@@ -648,22 +724,23 @@ class CanvasManager:
         if shape.label and shape.shape_type != "text":
             cx = (shape.x1 + shape.x2) / 2
             cy = (shape.y1 + shape.y2) / 2
-            shape.label_canvas_id = canvas.create_text(
-                cx + shape.label_offset_x, cy + shape.label_offset_y,
-                text=shape.label,
-                font=(getattr(shape, 'label_font', 'Arial'),
-                      getattr(shape, 'label_size', 10),
-                      "bold" if getattr(shape, 'label_bold', False) else "normal",
-                      "italic" if getattr(shape, 'label_italic', False) else "roman"),
-                fill=self.ink(getattr(shape, 'label_color', 'black') or "black"),
-                anchor=tk.CENTER,
-                justify={"left": tk.LEFT, "center": tk.CENTER,
-                         "right": tk.RIGHT}.get(
-                             getattr(shape, 'label_align', 'center'), tk.CENTER),
-                tags="shape_label"
-            )
+            if retain_body and shape.label_canvas_id is not None:
+                canvas.coords(shape.label_canvas_id, cx + shape.label_offset_x,
+                              cy + shape.label_offset_y)
+            else:
+                shape.label_canvas_id = canvas.create_text(
+                    cx + shape.label_offset_x, cy + shape.label_offset_y,
+                    text=shape.label,
+                    font=(shape.label_font, shape.label_size,
+                          "bold" if shape.label_bold else "normal",
+                          "italic" if shape.label_italic else "roman"),
+                    fill=self.ink(shape.label_color or "black"), anchor=tk.CENTER,
+                    justify={"left": tk.LEFT, "center": tk.CENTER, "right": tk.RIGHT}.get(
+                        shape.label_align, tk.CENTER),
+                    tags="shape_label",
+                )
 
-        self.draw_ports(shape)
+        self.draw_ports(shape, retain_items=retain_body)
         self.draw_wire_deco(shape)
 
     def ports_tag(self, shape):
@@ -798,10 +875,7 @@ class CanvasManager:
 
     def draw_wire_deco(self, shape):
         """Bit-slice tap glyph and net label on a wire — both draggable."""
-        if shape.shape_type not in LINE_TYPES:
-            return
-        poly = self.wire_polyline(shape)
-        if len(poly) < 2:
+        if not (shape.slice_label or shape.net_name) or shape.shape_type not in LINE_TYPES:
             return
         canvas = self.app.canvas
         tag = self.deco_tag(shape)
@@ -873,13 +947,22 @@ class CanvasManager:
         lum = (0.299 * r + 0.587 * g + 0.114 * b) / 65535.0
         return "#333333" if lum >= 0.55 else "#f0f0f0"
 
-    def draw_ports(self, shape):
+    def draw_ports(self, shape, *, retain_items=False):
         """Draw a pin stub + dot + name label for every named port."""
         if not getattr(shape, "ports", None):
             return
         canvas = self.app.canvas
         tag = self.ports_tag(shape)
         lbl_col = self.label_color_for(shape)
+        items = iter(canvas.find_withtag(tag) if retain_items else ())
+
+        def draw(create, *coords, **style):
+            item = next(items, None)
+            if item is None:
+                create(*coords, **style)
+            else:
+                canvas.coords(item, *coords)
+
         for p in shape.ports:
             px, py = shape.port_anchor(p['name'])   # edge anchor (wire attaches here)
             side = p.get('side', 'L')
@@ -894,11 +977,11 @@ class CanvasManager:
                 lx, ly, anch = px, py + off, tk.N
             else:  # 'B'
                 lx, ly, anch = px, py - off, tk.S
-            canvas.create_oval(px - 2.5, py - 2.5, px + 2.5, py + 2.5,
-                               fill=self.ink(shape.color), outline=self.ink(shape.color), tags=("port", tag))
+            draw(canvas.create_oval, px - 2.5, py - 2.5, px + 2.5, py + 2.5,
+                 fill=self.ink(shape.color), outline=self.ink(shape.color), tags=("port", tag))
             if not p.get('hide_label'):
-                canvas.create_text(lx, ly, text=p['name'], font=("Arial", 8),
-                                   fill=lbl_col, anchor=anch, tags=("port", tag, "port_label"))
+                draw(canvas.create_text, lx, ly, text=p['name'], font=("Arial", 8),
+                     fill=lbl_col, anchor=anch, tags=("port", tag, "port_label"))
 
             # Clock-edge triangle on a pin literally named 'clk'.
             if p['name'].lower() == 'clk':
@@ -911,19 +994,14 @@ class CanvasManager:
                     pts = (px - tri, py, px + tri, py, px, py + tri + 2)
                 else:
                     pts = (px - tri, py, px + tri, py, px, py - tri - 2)
-                canvas.create_polygon(*pts, outline=self.ink(shape.color), fill="",
-                                      width=max(1, shape.width - 1), tags=("port", tag))
+                draw(canvas.create_polygon, *pts, outline=self.ink(shape.color), fill="",
+                     width=max(1, shape.width - 1), tags=("port", tag))
 
-        self.draw_primitive_decor(shape, tag)
-
-    def draw_primitive_decor(self, shape, tag):
-        """Built-in glyphs that move/clear with the shape's port group."""
-        canvas = self.app.canvas
-        cx = (shape.x1 + shape.x2) / 2
-        cy = (shape.y1 + shape.y2) / 2
         if shape.shape_type == "adder":
-            canvas.create_text(cx, cy, text="+", font=("Arial", 18, "bold"),
-                               fill=self.label_color_for(shape), anchor=tk.CENTER, tags=("port", tag))
+            cx = (shape.x1 + shape.x2) / 2
+            cy = (shape.y1 + shape.y2) / 2
+            draw(canvas.create_text, cx, cy, text="+", font=("Arial", 18, "bold"),
+                 fill=lbl_col, anchor=tk.CENTER, tags=("port", tag))
 
     def flip_routing(self, shape):
         """Toggle h_first / v_first routing on an ortho line."""
@@ -972,6 +1050,7 @@ class CanvasManager:
         self.redraw_junctions()
 
     def clear_all(self, record_undo=True):
+        self.app._finish_wheel()
         if record_undo and self.shapes:
             self.record_state()
         if hasattr(self.app, 'canvas'):
@@ -980,6 +1059,9 @@ class CanvasManager:
             self.app.canvas.delete("port")
             self.app.canvas.delete("deco")
             self.app.canvas.delete("junction")
+            self.app.canvas.delete("image_resize_preview")
+        self._junction_items.clear()
+        self.junctions_pending = False
         self.shapes.clear()
         self.clear_selection()
         self.next_shape_id = 1
@@ -995,24 +1077,30 @@ class CanvasManager:
         rec['next_id'] = self.next_shape_id
 
     def _clear_canvas_items(self):
+        self.app._finish_wheel()
         canvas = self.app.canvas
         for tag in ("shape", "shape_label", "port", "deco", "junction",
                     "net_highlight", "highlight", "endpoint_handle",
-                    "resize_handle", "label_highlight", "drc", "page"):
+                    "resize_handle", "label_highlight", "drc", "page", "image_resize_preview",
+                    "group_highlight"):
             canvas.delete(tag)
+        self._junction_items.clear()
+        self.junctions_pending = False
+        self._group_highlights.clear()
 
     def _load_active(self):
         """Repaint the canvas from the active sheet's stored shapes."""
         if not hasattr(self.app, 'canvas'):
             return
         self._clear_canvas_items()
-        self.shapes = []
         rec = self.sheets[self.active_sheet]
-        self.next_shape_id = rec.get('next_id', 1)
-        for sd in rec.get('shapes', []):
-            self.add_shape(Shape.from_dict(dict(sd)), record_undo=False)
-        self.rebuild_connections()
-        self.redraw_junctions()
+        self.shapes = [Shape.from_dict(dict(sd)) for sd in rec.get('shapes', [])]
+        highest_id = max((shape.shape_id for shape in self.shapes), default=0)
+        self.next_shape_id = max(rec.get('next_id', 1), highest_id + 1)
+        for shape in self.shapes:
+            self._assign_shape_id(shape)
+        self.rebuild_connections(repaint=False)
+        self.draw_shapes()
         self.clear_selection()
         self.app.update_scrollregion()
         self.app.draw_page_boundary()
@@ -1320,15 +1408,12 @@ class CanvasManager:
                 pts = [[w.x1, w.y1]] + [list(p) for p in (w.waypoints or [])] + [[w.x2, w.y2]]
                 raw[w.shape_id] = (pts, ns, ne)
 
-            items = list(raw.items())
-            for wid, (pts, ns, ne) in items:
+            segments = SegmentIndex({wid: data[0] for wid, data in raw.items()})
+            for wid, (pts, ns, ne) in raw.items():
                 for ep_pt, ep_node in ((pts[0], ns), (pts[-1], ne)):
-                    for wid2, (pts2, ns2, ne2) in items:
-                        if wid2 == wid:
-                            continue
-                        if any(self._seg_has_interior_point(ep_pt, pts2[k], pts2[k + 1])
-                               for k in range(len(pts2) - 1)):
-                            union(ep_node, ns2)
+                    for wid2, _, a, b in segments.near(ep_pt):
+                        if wid2 != wid and self._seg_has_interior_point(ep_pt, a, b):
+                            union(ep_node, raw[wid2][1])
                             break
 
         comps = {}
@@ -1380,7 +1465,7 @@ class CanvasManager:
 
     def clear_selection(self):
         self.selected_shape = None
-        self.selected_shapes = []
+        self.clear_group_selection()
         self.editing_endpoint = None
         if hasattr(self.app, 'canvas'):
             self.app.canvas.delete("highlight")
@@ -1388,7 +1473,6 @@ class CanvasManager:
             self.app.canvas.delete("label_highlight")
             self.app.canvas.delete("resize_handle")
             self.app.canvas.delete("net_highlight")
-            self.app.canvas.delete("group_highlight")
         self.app.editing_label = False
         self.app.label_shape = None
         self.app.resizing_shape = False
@@ -1405,6 +1489,7 @@ class CanvasManager:
     def clear_group_selection(self):
         """Drop the marquee group selection and its highlight."""
         self.selected_shapes = []
+        self._group_highlights.clear()
         if hasattr(self.app, 'canvas'):
             self.app.canvas.delete("group_highlight")
 
@@ -1422,14 +1507,21 @@ class CanvasManager:
     def draw_group_highlight(self):
         """Dashed green box around every shape in the group selection."""
         canvas = self.app.canvas
-        canvas.delete("group_highlight")
+        highlights = self._group_highlights
+        selected = {shape.shape_id for shape in self.selected_shapes}
+        for shape_id in highlights.keys() - selected:
+            canvas.delete(highlights.pop(shape_id))
         for shape in self.selected_shapes:
             b = self.app._shape_bounds(shape)
             if not b:
                 continue
-            canvas.create_rectangle(b[0] - 3, b[1] - 3, b[2] + 3, b[3] + 3,
-                                    outline="#2e8b57", dash=(4, 3), width=2,
-                                    tags="group_highlight")
+            coords = (b[0] - 3, b[1] - 3, b[2] + 3, b[3] + 3)
+            item = highlights.get(shape.shape_id)
+            if item is None:
+                highlights[shape.shape_id] = canvas.create_rectangle(
+                    *coords, outline="#2e8b57", dash=(4, 3), width=2, tags="group_highlight")
+            else:
+                canvas.coords(item, *coords)
 
     # Fixed offset applied to a pasted group so it doesn't land exactly on
     # top of the source (small, consistent — matches most drawing tools).
@@ -1505,10 +1597,11 @@ class CanvasManager:
                 # else: target wasn't part of the copied set — detach.
             data['connections'] = kept
         new_shapes = [Shape.from_dict(d) for d in new_dicts]
-        for shape in new_shapes:
-            self.draw_shape(shape)
-            self.shapes.append(shape)
-        self.redraw_junctions()
+        self.shapes.extend(new_shapes)
+        with self.routing_batch():
+            for shape in new_shapes:
+                self.draw_shape(shape)
+            self.redraw_junctions()
         self.set_group_selection(new_shapes)
         n = len(new_shapes)
         self.app.status_bar.config(
@@ -1594,19 +1687,25 @@ class CanvasManager:
         t = min(tx, ty)
         return (cx + dx * t, cy + dy * t)
 
-    def rebuild_connections(self):
+    def rebuild_connections(self, repaint=True):
+        targets = {shape.shape_id: shape for shape in self.shapes}
+        touched = []
         for shape in self.shapes:
             if shape.shape_type in LINE_TYPES:
                 for conn_data in shape.connections:
-                    target = next((s for s in self.shapes
-                                   if s.shape_id == conn_data['target_id']), None)
+                    target = targets.get(conn_data['target_id'])
                     if target:
                         snap_x, snap_y = self.get_connection_point(target, shape, conn_data['endpoint'])
                         if conn_data['endpoint'] == 'start':
                             shape.x1, shape.y1 = snap_x, snap_y
                         else:
                             shape.x2, shape.y2 = snap_x, snap_y
-                        self.redraw_shape(shape)
+                        if not touched or touched[-1] is not shape:
+                            touched.append(shape)
+        if repaint:
+            with self.routing_batch():
+                for shape in touched:
+                    self.redraw_shape(shape)
 
     def get_connection_point(self, target_shape, line_shape, endpoint):
         # Prefer a stored named-port binding so the wire stays pinned to the
@@ -1637,9 +1736,16 @@ class CanvasManager:
         snap_x, snap_y = x, y
         snap_shape = None
         snap_port = None
+        grid_pad = getattr(self.app, "grid_spacing", 0) / 2 if getattr(
+            self.app, "snap_to_grid", False) else 0
 
         for shape in self.shapes:
-            if shape == exclude_shape or shape.shape_type in LINE_TYPES:
+            if shape is exclude_shape or shape.shape_type in LINE_TYPES:
+                continue
+            bx1, by1, bx2, by2 = shape.get_bounds()
+            # Allow for grid-rounded midpoints on legacy primitives.
+            pad = min_dist + grid_pad
+            if not (bx1 - pad <= x <= bx2 + pad and by1 - pad <= y <= by2 + pad):
                 continue
 
             # Candidates are (px, py, port_name). Named ports carry their name;
@@ -1696,14 +1802,72 @@ class CanvasManager:
         self.last_snap_port = snap_port
         return snap_x, snap_y, snap_shape
 
-    def redraw_shape(self, shape):
-        self.app.canvas.delete(shape.canvas_id)
-        self.app.canvas.delete(self.ports_tag(shape))
+    def redraw_shape(self, shape, *, retain_body=False, defer_raster=False):
+        if not retain_body:
+            self.app.canvas.delete(shape.canvas_id)
+            self.app.canvas.delete(self.ports_tag(shape))
         self.app.canvas.delete(self.deco_tag(shape))
-        if shape.label_canvas_id:
+        if shape.label_canvas_id and not retain_body:
             self.app.canvas.delete(shape.label_canvas_id)
             shape.label_canvas_id = None
-        self.draw_shape(shape)
+        self.draw_shape(shape, retain_body=retain_body, defer_raster=defer_raster)
+
+    def draw_shapes(self):
+        with self.routing_batch():
+            for shape in self.shapes:
+                self.draw_shape(shape)
+            self.redraw_junctions()
+
+    def move_block_items(self, shape, dx, dy):
+        canvas = self.app.canvas
+        canvas.move(shape.canvas_id, dx, dy)
+        if shape.shape_type == "image":
+            self.app.viewport_images.move_outline(shape, dx, dy)
+        if shape.ports or shape.shape_type in ("adder", "connector", "connector_on"):
+            canvas.move(self.ports_tag(shape), dx, dy)
+        if shape.label_canvas_id:
+            canvas.move(shape.label_canvas_id, dx, dy)
+
+    def update_image_raster(self, shape, *, create=False, preview=False):
+        from image_assets import render_image
+
+        canvas = self.app.canvas
+        x, y, _, _ = shape.get_bounds()
+        raster = render_image(shape, canvas.zoom, preview=preview)
+        if create or shape.canvas_id is None:
+            shape.canvas_id = canvas.create_raster(x, y, raster, tags="shape")
+        else:
+            canvas.update_raster(shape.canvas_id, x, y, raster)
+            canvas.itemconfigure(shape.canvas_id, state="normal")
+        if not preview:
+            self.app.viewport_images.remember(shape, raster)
+
+    def plain_preview_wire(self, shape):
+        """A wire that can share an interactive raster layer without losing detail."""
+        return (shape.shape_type in ("line", "ortho_line") and not shape.annotation
+                and not (shape.bus or shape.label or shape.net_name or shape.slice_label)
+                and self.wire_arrow(shape) == tk.NONE and not dash_tuple(shape))
+
+    def update_wire_geometry(self, shape):
+        """Move an existing wire body, updating any route-dependent labels."""
+        if shape.shape_type == "block_arrow":
+            self.redraw_shape(shape)
+            return
+        self.app.canvas.coords(shape.canvas_id, *self.wire_canvas_coords(shape))
+        if shape.label_canvas_id:
+            self.app.canvas.coords(shape.label_canvas_id,
+                                   (shape.x1 + shape.x2) / 2 + shape.label_offset_x,
+                                   (shape.y1 + shape.y2) / 2 + shape.label_offset_y)
+        if shape.slice_label or shape.net_name:
+            self.app.canvas.delete(self.deco_tag(shape))
+            self.draw_wire_deco(shape)
+
+    def wire_canvas_coords(self, shape):
+        points = self.wire_polyline(shape)
+        # Tk needs two points even for a wire with coincident endpoints.
+        if len(points) == 1:
+            points.append(points[0])
+        return [value for point in points for value in point]
 
     def wire_polyline(self, shape):
         """Drawn point list for a wire (straight or ortho), deduplicated."""
@@ -1743,12 +1907,19 @@ class CanvasManager:
         interior segment (a T-junction)."""
         if not hasattr(self.app, 'canvas'):
             return
+        self.junctions_pending = False
         canvas = self.app.canvas
-        canvas.delete("junction")
-        for pt in self.compute_junctions():
+        points = {tuple(pt) for pt in self.compute_junctions()}
+        for pt in self._junction_items.keys() - points:
+            canvas.delete(self._junction_items.pop(pt))
+        for pt in points - self._junction_items.keys():
             r = 4
-            canvas.create_oval(pt[0] - r, pt[1] - r, pt[0] + r, pt[1] + r,
-                               fill=self.ink('black'), outline=self.ink('black'), tags=("junction",))
+            self._junction_items[pt] = canvas.create_oval(
+                pt[0] - r, pt[1] - r, pt[0] + r, pt[1] + r,
+                fill=self.ink('black'), outline=self.ink('black'), tags="junction")
+        if self._junction_items:
+            canvas.itemconfigure("junction", state="normal")
+            canvas.tag_raise("junction")
 
     def compute_junctions(self, shapes=None):
         """Junction-dot points for the given shapes (defaults to self.shapes):
@@ -1758,7 +1929,8 @@ class CanvasManager:
             shapes = self.shapes
         wires = [s for s in shapes if s.shape_type in LINE_TYPES
                  and not getattr(s, 'annotation', False)]
-        polys = {s.shape_id: self.wire_polyline(s) for s in wires}
+        with self.routing_batch():
+            polys = {s.shape_id: self.wire_polyline(s) for s in wires}
 
         def key(pt):
             return (round(pt[0] / 2.0) * 2, round(pt[1] / 2.0) * 2)
@@ -1773,25 +1945,22 @@ class CanvasManager:
                 terminals.append((s.shape_id, pt))
                 counts[key(pt)] = counts.get(key(pt), 0) + 1
 
+        segments = SegmentIndex(polys)
+        bends = defaultdict(set)
+        for sid, poly in polys.items():
+            for pt in poly[1:-1]:
+                bends[key(pt)].add(sid)
         dots = {}
         for sid, pt in terminals:
             if counts[key(pt)] >= 3:
                 dots[key(pt)] = pt
         for sid, pt in terminals:
-            for s2 in wires:
-                if s2.shape_id == sid:
-                    continue
-                poly2 = polys[s2.shape_id]
-                # A T-tap either lands mid-segment (interior point) OR exactly
-                # on one of s2's own BEND vertices (a corner) — the latter is
-                # excluded from _seg_has_interior_point on purpose (so a
-                # wire's own bends never self-flag), but here s2 is a
-                # DIFFERENT wire, so landing on its corner is a real junction.
-                on_bend = any(key(poly2[j]) == key(pt) for j in range(1, len(poly2) - 1))
-                if on_bend or any(self._seg_has_interior_point(pt, poly2[i], poly2[i + 1])
-                                   for i in range(len(poly2) - 1)):
-                    dots[key(pt)] = pt
-                    break
+            cell = key(pt)
+            on_bend = bends.get(cell)
+            if ((on_bend and (len(on_bend) > 1 or sid not in on_bend))
+                    or any(other != sid and self._seg_has_interior_point(pt, a, b)
+                           for other, _, a, b in segments.near(pt))):
+                dots[cell] = pt
         return list(dots.values())
 
     def shapes_for_sheet(self, index):
@@ -1844,7 +2013,7 @@ class CanvasManager:
             canvas.tag_lower("net_highlight", "shape")
         return len(matches)
 
-    def update_connected_lines(self, moved_shape, skip_ids=None):
+    def update_connected_lines(self, moved_shape, skip_ids=None, *, defer_junctions=False):
         """Re-pin wires connected to moved_shape's ports (and, for the
         auto-router, reroute them from scratch).
 
@@ -1854,23 +2023,32 @@ class CanvasManager:
         would discard that correct, already-consistent geometry and let the
         auto-router restagger multiple wires on the same pin side from
         scratch, which can come out differently than the original layout."""
-        skip_ids = skip_ids or set()
-        for shape in self.shapes:
-            if shape.shape_id in skip_ids:
-                continue
-            if shape.shape_type not in LINE_TYPES:
-                continue
-            touched = False
-            for conn in shape.connections:
-                if isinstance(conn, dict) and conn.get('target_id') == moved_shape.shape_id:
-                    snap_x, snap_y = self.get_connection_point(
-                        moved_shape, shape, conn['endpoint'])
-                    if conn['endpoint'] == 'start':
-                        shape.x1, shape.y1 = snap_x, snap_y
+        wires_changed = self.update_wires_for_blocks((moved_shape,), skip_ids)
+        if defer_junctions:
+            if wires_changed or moved_shape.shape_type in LINE_TYPES:
+                self.defer_junctions()
+        else:
+            self.redraw_junctions()
+
+    def update_wires_for_blocks(self, blocks, skip_ids=()):
+        """Update every affected endpoint before computing any channel ranks."""
+        targets = {block.shape_id: block for block in blocks}
+        if not targets:
+            return False
+        skip_ids = skip_ids or ()
+        touched = {}
+        with self.routing_batch():
+            for target_id, block in targets.items():
+                for wire, endpoint in self._routing_lookup[1].get(target_id, ()):
+                    if wire.shape_id in skip_ids:
+                        continue
+                    x, y = self.get_connection_point(block, wire, endpoint)
+                    if endpoint == "start":
+                        wire.x1, wire.y1 = x, y
                     else:
-                        shape.x2, shape.y2 = snap_x, snap_y
-                    touched = True
-            if touched:
+                        wire.x2, wire.y2 = x, y
+                    touched[wire.shape_id] = wire
+            for shape in touched.values():
                 # A SOFT manual route (drawn with click-bends) is released to
                 # the auto-router now that a connected component moved, so it
                 # reroutes cleanly with fresh perpendicular pin approaches. An
@@ -1879,5 +2057,37 @@ class CanvasManager:
                         and not getattr(shape, 'user_routed', False)):
                     shape.waypoints = []
                     shape.manual_route = False
-                self.redraw_shape(shape)
-        self.redraw_junctions()
+            # A changed wire can also change the fan direction at its far pin.
+            # Refresh only the ortho siblings sharing those pin sides.
+            affected = dict(touched)
+            by_id, attached, _ = self._routing_lookup
+            sides = set()
+            for wire in touched.values():
+                for conn in wire.connections:
+                    target = by_id.get(conn.get("target_id"))
+                    if target and target.shape_type not in ("connector", "connector_on"):
+                        pin = self._resolve_pin(target, wire, conn["endpoint"])
+                        if pin:
+                            sides.add((target.shape_id, pin[0]))
+            for target_id, side in sides:
+                for wire, endpoint in attached[target_id]:
+                    if (wire.shape_id not in affected and wire.shape_id not in skip_ids
+                            and wire.shape_type in ("ortho_line", "ortho_arrow")
+                            and not self._honor_waypoints(wire)):
+                        pin = self._resolve_pin(by_id[target_id], wire, endpoint)
+                        if pin and pin[0] == side:
+                            affected[wire.shape_id] = wire
+            for wire in affected.values():
+                self.update_wire_geometry(wire)
+        return bool(touched)
+
+    def defer_junctions(self):
+        """Hide potentially stale dots until the mouse gesture completes."""
+        if not self.junctions_pending:
+            self.junctions_pending = True
+            if self._junction_items:
+                self.app.canvas.itemconfigure("junction", state="hidden")
+
+    def finish_junctions(self):
+        if self.junctions_pending:
+            self.redraw_junctions()

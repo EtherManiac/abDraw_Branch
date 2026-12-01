@@ -5,6 +5,7 @@
 Shape data structures and utilities for abDraw
 """
 from dataclasses import dataclass, field, asdict
+from copy import deepcopy
 from typing import Optional, List, Dict, Any
 import json
 import math
@@ -262,8 +263,13 @@ class Shape:
 
     def to_dict(self):
         """Convert shape to dictionary for saving"""
-        data = asdict(self)
+        data = vars(self).copy()
         data.pop('canvas_id', None)
+        data.pop('label_canvas_id', None)
+        # The other fields are immutable, including embedded image strings.
+        for name in ("connections", "ports", "params", "waypoints"):
+            value = data[name]
+            data[name] = deepcopy(value) if value else (None if value is None else value.copy())
         if self.image_data is None:
             data.pop('image_data')
         return data
@@ -272,6 +278,7 @@ class Shape:
     def from_dict(cls, data):
         """Create shape from dictionary"""
         data.pop('canvas_id', None)
+        data.pop('label_canvas_id', None)
         data.setdefault('routing', 'h_first')
         data.setdefault('waypoints', [])
         data.setdefault('ports', [])

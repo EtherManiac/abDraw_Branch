@@ -255,9 +255,7 @@ class FileManager:
         cm = self.app.canvas_manager
         shapes = cm.shapes_for_sheet(index)
         sheet_rec = cm.sheets[index]
-        saved = cm.shapes
-        cm.shapes = shapes            # geometry methods compute against this sheet
-        try:
+        with cm.sheet_geometry(shapes):
             # Start from the sheet's defined page size — this is the floor.
             minx = miny = 0
             maxx = sheet_rec.get('width', 1700)
@@ -312,8 +310,6 @@ class FileManager:
 
             self._img_title_block(draw, page_w, page_h, index)
             return img
-        finally:
-            cm.shapes = saved
 
     def export_netlist(self):
         """Write the package netlist to a text file."""
