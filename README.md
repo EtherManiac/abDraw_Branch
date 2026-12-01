@@ -99,6 +99,35 @@ python main.py
 
 ## Usage notes
 
+### Scripted diagrams and live reload
+
+Use the Python API in `abdraw.py` to create or revise projects and render PNG
+previews without opening a window. See [AGENTS.md](AGENTS.md) for API examples,
+the native JSON format, and safe editing conventions.
+
+For agent-generated schematics, use `Project.diagram()` to describe assemblies,
+pins, and harnesses before placing them. Its explicit layout pass sizes and
+arranges blocks, routes around obstacles, places graphical conductors, and
+reports drawing-quality issues separately from electrical validation. Start
+with `python -m examples.layout_demo output/layout-example.abdraw`.
+
+```bash
+python generate_demo.py demo.abdraw --step --preview demo.png
+python -m unittest discover -s tests
+```
+
+Open the first revision in abDraw and turn on **View → Auto-Reload on External
+Changes**. Press Enter in the demo terminal to publish each stage. Auto-reload
+is off by default. It waits for active gestures to finish and keeps the last
+valid drawing while an external file is incomplete. It preserves zoom, pan,
+display preferences, and selection on a surviving sheet matched by name.
+Each successful external reload starts a fresh undo/redo history.
+
+If the GUI has unsaved edits, abDraw asks which version to show. Choose **No**
+to keep the local draft and pause monitoring. Use **Save As** to keep both
+versions, or **View → Reload from Disk…** to explicitly load the disk version
+and resume monitoring when enabled.
+
 ### Image-backed blocks
 
 1. Click **🖼 Image** on the toolbar or choose **Edit > Insert Image…** to open

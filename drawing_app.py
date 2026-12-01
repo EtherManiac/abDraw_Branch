@@ -481,6 +481,11 @@ class DrawingApp:
 
         view_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="View", menu=view_menu)
+        self.auto_reload_var = tk.BooleanVar(value=False)
+        view_menu.add_checkbutton(label="Auto-Reload on External Changes",
+                                  variable=self.auto_reload_var, command=self.file_manager.toggle_auto_reload)
+        view_menu.add_command(label="Reload from Disk…", command=self.file_manager.reload_from_disk)
+        view_menu.add_separator()
         self.grid_enabled_var = tk.BooleanVar(value=True)
         view_menu.add_checkbutton(label="Show Grid", variable=self.grid_enabled_var,
                                   command=self.toggle_grid, accelerator="Ctrl+G")
@@ -1777,6 +1782,7 @@ class DrawingApp:
             shape.x2 += dx;  shape.y2 += dy
         for wp in shape.waypoints:
             wp[0] += dx;  wp[1] += dy
+        self.canvas_manager.move_assembly_children(shape, dx, dy)
         self.canvas_manager.update_connected_lines(shape, defer_junctions=True)
         self.canvas_manager.drag_data["x"] = x
         self.canvas_manager.drag_data["y"] = y
@@ -2031,6 +2037,7 @@ class DrawingApp:
                         shape.x2 += snap_dx;  shape.y2 += snap_dy
                     for wp in shape.waypoints:
                         wp[0] += snap_dx;  wp[1] += snap_dy
+                    self.canvas_manager.move_assembly_children(shape, snap_dx, snap_dy)
                     self.canvas_manager.update_connected_lines(shape, defer_junctions=True)
         self.canvas_manager.finish_junctions()
 
@@ -2513,7 +2520,10 @@ class DrawingApp:
         if dx == 0 and dy == 0:
             return
         cm = self.canvas_manager
-        sel = cm.selected_shapes
+        existing = {shape.shape_id: shape for shape in cm.selected_shapes}
+        for shape in cm.selected_shapes:
+            existing.update((child.shape_id, child) for child in cm.assembly_children(shape))
+        sel = list(existing.values())
         by_id = {s.shape_id: s for s in sel}
         sel_ids = set(by_id)
 

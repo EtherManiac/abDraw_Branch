@@ -85,6 +85,19 @@ class ViewportImages:
         self.photos.put(key, self.canvas._raster_refs[shape.canvas_id], raster.size)
         self._remove_outline(shape.canvas_id)
 
+    def restore_cached(self, shape):
+        """Reattach an exact-scale image when repainting or reloading a sheet."""
+        bounds = shape.get_bounds()
+        key = (shape.image_data, pixel_size(bounds, self.canvas.zoom))
+        photo = self.photos.get(key)
+        if photo is None:
+            return False
+        zoom = self.canvas.zoom
+        shape.canvas_id = self.canvas.place_photo(bounds[0] * zoom, bounds[1] * zoom,
+                                                 photo, tags="shape")
+        self.displayed[shape.canvas_id] = (key, True)
+        return True
+
     def hit_target(self, item):
         return self.outline_targets.get(item, item)
 

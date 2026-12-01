@@ -4,11 +4,12 @@
 """
 File operations for abDraw (save/load/export)
 """
-import json
 import os
+from pathlib import Path
 from tkinter import filedialog, messagebox
 from PIL import Image, ImageDraw
 import tkinter as tk
+from project_io import atomic_save, file_signature, read_project
 
 
 class FileManager:
@@ -19,6 +20,12 @@ class FileManager:
         self.current_file = None
         self.modified = False
         self._font_cache = {}
+        self.signature = None
+        # The headless exporter only needs this class's rendering methods.
+        if hasattr(app, "root"):
+            from live_reload import LiveReload
+
+            self.live_reload = LiveReload(self)
 
     def new_drawing(self):
         """Create a new drawing"""
@@ -27,6 +34,8 @@ class FileManager:
 
         self.app.canvas_manager.reset_package()
         self.current_file = None
+        self.signature = None
+        self.live_reload.reset()
         self.modified = False
         self.app.root.title("abDraw - Untitled")
         return True
@@ -46,13 +55,14 @@ class FileManager:
             return False
 
         try:
-            with open(filename, 'r') as f:
-                data = json.load(f)
+            data, signature = read_project(filename)
 
             # Load the whole package (v2 multi-sheet, or legacy single-sheet).
             self.app.canvas_manager.load_package(data)
 
-            self.current_file = filename
+            self.current_file = str(Path(filename).resolve())
+            self.signature = signature
+            self.live_reload.reset()
             self.modified = False
             self.app.root.title(f"abDraw - {os.path.basename(filename)}")
             self.app.status_bar.config(text=f"Opened: {os.path.basename(filename)}")
@@ -88,11 +98,11 @@ class FileManager:
             # Prepare data (full multi-sheet package)
             data = self.app.canvas_manager.serialize_package()
 
-            # Save to file
-            with open(filename, 'w') as f:
-                json.dump(data, f, indent=2)
-
+            filename = str(Path(filename).resolve())
+            same_file = self.current_file and os.path.normcase(self.current_file) == os.path.normcase(filename)
+            self.signature = atomic_save(filename, data, expected=self.signature if same_file else None)
             self.current_file = filename
+            self.live_reload.reset()
             self.modified = False
             self.app.root.title(f"abDraw - {os.path.basename(filename)}")
             self.app.status_bar.config(text=f"Saved: {os.path.basename(filename)}")
@@ -101,6 +111,102 @@ class FileManager:
         except Exception as e:
             messagebox.showerror("Error", f"Failed to save file:\n{str(e)}")
             return False
+
+    def reload_busy(self):
+        app = self.app
+        return ((app._left_drawing and app.interaction is not None)
+                or app._pan_button is not None or app.ortho_in_progress
+                or app._wheel_active or app._wheel_frame is not None
+                or app.root.grab_current() is not None)
+
+    def accept_external(self, signature, data):
+        """Apply a validated revision on the Tk thread with conflict protection."""
+        try:
+            if file_signature(self.current_file) != signature:
+                return "retry"
+        except OSError:
+            return "retry"
+        if self.modified:
+            reload = messagebox.askyesno(
+                "Project changed on disk",
+                "An external version is available. Reload it and discard the unsaved edits "
+                "in this window?\n\nChoose No to keep editing. Use Save As to preserve your "
+                "edits in a separate project.",
+                parent=self.app.root)
+            if not reload:
+                self.app.status_bar.config(text="Auto-reload paused · external version kept on disk")
+                return "keep"
+            try:
+                if file_signature(self.current_file) != signature:
+                    return "retry"
+            except OSError:
+                return "retry"
+
+        app, cm = self.app, self.app.canvas_manager
+        backup = cm.serialize_package()
+        undo, redo = cm.undo_stack[:], cm.redo_stack[:]
+        selected = cm.selected_shape.shape_id if cm.selected_shape else None
+        group = [shape.shape_id for shape in cm.selected_shapes]
+        sheet_index = cm.active_sheet
+        sheet_name = cm.sheets[sheet_index]["name"]
+        zoom = app.canvas.zoom
+        origin = app.canvas.canvasx(0) * zoom, app.canvas.canvasy(0) * zoom
+        incoming = dict(data, theme=app.theme)
+        sheets = incoming["sheets"]
+        matching = (sheet_index if sheet_index < len(sheets) and sheets[sheet_index]["name"] == sheet_name
+                    else next((i for i, sheet in enumerate(sheets) if sheet["name"] == sheet_name), None))
+        same_sheet = matching is not None
+        if same_sheet:
+            incoming["active"] = matching
+
+        def restore_view(selection):
+            app._move_view_origin(*origin)
+            if selection:
+                lookup = {shape.shape_id: shape for shape in cm.shapes}
+                if group:
+                    cm.set_group_selection([lookup[shape_id] for shape_id in group if shape_id in lookup])
+                elif selected in lookup:
+                    cm.selected_shape = lookup[selected]
+                    app._reapply_selection_highlight()
+
+        try:
+            cm.load_package(incoming)
+        except Exception as exc:
+            cm.load_package(backup)
+            cm.undo_stack[:], cm.redo_stack[:] = undo, redo
+            restore_view(True)
+            app.status_bar.config(text=f"External project could not be displayed · {exc}")
+            return "failed"
+        restore_view(same_sheet)
+        self.signature = signature
+        self.modified = False
+        app.root.title(f"abDraw - {os.path.basename(self.current_file)}")
+        app.status_bar.config(text=f"Reloaded external changes · {os.path.basename(self.current_file)}")
+        return "loaded"
+
+    def reload_from_disk(self):
+        if not self.current_file or self.reload_busy():
+            return
+        from abdraw import Project
+
+        try:
+            project = Project.load(self.current_file)
+            errors = project.validate()
+            if errors:
+                raise ValueError("\n".join(errors))
+            outcome = self.accept_external(project.signature, project.to_dict())
+            if outcome == "loaded":
+                self.live_reload.reset()
+        except Exception as exc:
+            messagebox.showerror("Reload Project", str(exc), parent=self.app.root)
+
+    def toggle_auto_reload(self):
+        enabled = self.app.auto_reload_var.get()
+        self.live_reload.set_enabled(enabled)
+        status = "enabled" if enabled else "disabled"
+        if enabled and self.live_reload.suspended:
+            status = "paused · use Reload from Disk or Save As"
+        self.app.status_bar.config(text=f"Auto-reload {status}")
 
     # ------------------------------------------------------------------
     # Image / document export (per-sheet and whole-package)
@@ -432,16 +538,7 @@ class FileManager:
             draw.ellipse([dx - 2.5, dy - 2.5, dx + 2.5, dy + 2.5],
                          fill="black", outline="black")
             if not p.get('hide_label'):
-                # Match the canvas: push a clk label past its clock triangle.
-                off = 12 if p['name'].lower() == 'clk' else (4 if side in ('L', 'R') else 5)
-                if side == 'L':
-                    lx, ly, anch = px + off, py, "w"
-                elif side == 'R':
-                    lx, ly, anch = px - off, py, "e"
-                elif side == 'T':
-                    lx, ly, anch = px, py + off, "n"
-                else:
-                    lx, ly, anch = px, py - off, "s"
+                lx, ly, anch = s.pin_label_position(p, (px, py))
                 tx, ty = T(lx, ly)
                 self._text(draw, tx, ty, p['name'], self._font(9),
                            lbl_col, self._anchor(anch), allow_light=True)
@@ -504,6 +601,10 @@ class FileManager:
     def _img_wire(self, draw, cm, s, T):
         """Draw a wire (straight/ortho), bus width, arrowhead, slice tap, net label."""
         import math
+        params = s.params or {}
+        if params.get("layout_proxy"):
+            return
+        ink = s.color if params.get("layout_harness_graphic") and not s.bus else "black"
         poly = cm.wire_polyline(s)
         if len(poly) < 2:
             return
@@ -513,9 +614,9 @@ class FileManager:
         from canvas_manager import dash_tuple
         pat = dash_tuple(s)
         if pat:
-            self._dashed_poly(draw, pts, "black", w, pat)
+            self._dashed_poly(draw, pts, ink, w, pat)
         else:
-            draw.line(pts, fill="black", width=w, joint="curve")
+            draw.line(pts, fill=ink, width=w, joint="curve")
         # Arrowheads, honoring an explicit arrow_ends override.
         mode = getattr(s, 'arrow_ends', None)
         if mode is None:

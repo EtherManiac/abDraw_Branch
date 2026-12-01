@@ -36,6 +36,10 @@ def set_port_grid(spacing):
     _PORT_GRID = spacing or 0
 
 
+def port_grid():
+    return _PORT_GRID
+
+
 # Outward unit direction for each side, and the length of a pin's lead stub.
 # Wires attach to the tip of this lead (offset from the block edge) so the
 # orthogonal turn happens in open space, not against the block edge.
@@ -345,18 +349,18 @@ class Shape:
         same = self.ports_on_side(side)
         idx = same.index(port)
         n = len(same)
-        if self.shape_type == "image":
-            fraction = port.get("position")
-            if fraction is None:
-                fraction = (idx + 1) / (n + 1)
-            if side in ("L", "R"):
-                return (x1 if side == "L" else x2, y1 + fraction * (y2 - y1))
-            return (x1 + fraction * (x2 - x1), y1 if side == "T" else y2)
+        fraction = port.get("position")
+        if fraction is None and self.shape_type == "image":
+            fraction = (idx + 1) / (n + 1)
+        offset = port.get("offset", 0)
         if side in ('L', 'R'):
-            ys = edge_positions(y1, y2, n)
-            return (x1 if side == 'L' else x2, ys[idx])
-        xs = edge_positions(x1, x2, n)
-        x = xs[idx]
+            y = edge_positions(y1, y2, n)[idx] if fraction is None else y1 + fraction * (y2 - y1)
+            if fraction is not None or offset:
+                y = max(y1, min(y2, y + offset))
+            return (x1 if side == 'L' else x2, y)
+        x = edge_positions(x1, x2, n)[idx] if fraction is None else x1 + fraction * (x2 - x1)
+        if fraction is not None or offset:
+            x = max(x1, min(x2, x + offset))
         y = y1 if side == 'T' else y2
         # A mux's top and bottom edges are slanted (trapezoid), so a T/B pin
         # must ride that slope instead of sitting on the bounding-box edge —
@@ -386,3 +390,12 @@ class Shape:
         if lead is None:
             lead = port_lead_length()
         return (ax + dx * lead, ay + dy * lead)
+
+    def pin_label_position(self, pin, anchor_point=None):
+        x, y = self.port_anchor(pin["name"]) if anchor_point is None else anchor_point
+        side = pin.get("side", "L")
+        distance = 12 if pin["name"].lower() == "clk" else (4 if side in ("L", "R") else 5)
+        dx, dy = PORT_OUTWARD[side]
+        anchor = {"L": "w", "R": "e", "T": "n", "B": "s"}[side]
+        return (x - dx * distance + pin.get("label_offset_x", 0),
+                y - dy * distance + pin.get("label_offset_y", 0), anchor)

@@ -1,0 +1,46 @@
+{
+  "before": {
+    "objects": 452,
+    "nets": 24,
+    "sheet_size": [
+      3390,
+      2220
+    ],
+    "inset_area_fractions": {
+      "DUT PCB": 0.356,
+      "FIXTURE PCB - REV 3": 0.14
+    },
+    "errors": {
+      "text_over_object": 1,
+      "text_over_wire": 1
+    },
+    "warnings": {
+      "small_text": 60,
+      "floating_breakout": 43,
+      "small_image": 1
+    },
+    "audit_and_netlist_seconds": 0.325,
+    "preview_seconds": 0.555
+  },
+  "layout_seconds": 3.146,
+  "after": {
+    "objects": 260,
+    "nets": 24,
+    "sheet_size": [
+      2691,
+      2137
+    ],
+    "inset_area_fractions": {
+      "DUT PCB": 0.635,
+      "FIXTURE PCB - REV 3": 0.277
+    },
+    "errors": {},
+    "warnings": {
+      "pin_spacing": 1
+    },
+    "audit_and_netlist_seconds": 0.161,
+    "preview_seconds": 0.298
+  },
+  "remaining_diagnostics": [],
+  "source_unchanged": true
+}

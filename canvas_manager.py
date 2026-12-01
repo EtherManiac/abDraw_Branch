@@ -628,6 +628,8 @@ class CanvasManager:
             kw = dict(fill=self.ink(shape.color), width=lw, dash=dash,
                       tags="shape", joinstyle=tk.MITER,
                       arrow=self.wire_arrow(shape), arrowshape=arsh)
+            if (shape.params or {}).get("layout_proxy"):
+                kw["state"] = "hidden"
             shape.canvas_id = canvas.create_line(*flat, **kw)
 
         elif shape.shape_type == "block_arrow":
@@ -875,7 +877,8 @@ class CanvasManager:
 
     def draw_wire_deco(self, shape):
         """Bit-slice tap glyph and net label on a wire — both draggable."""
-        if not (shape.slice_label or shape.net_name) or shape.shape_type not in LINE_TYPES:
+        if (not (shape.slice_label or shape.net_name) or shape.shape_type not in LINE_TYPES
+                or (shape.params or {}).get("layout_proxy")):
             return
         canvas = self.app.canvas
         tag = self.deco_tag(shape)
@@ -966,17 +969,7 @@ class CanvasManager:
         for p in shape.ports:
             px, py = shape.port_anchor(p['name'])   # edge anchor (wire attaches here)
             side = p.get('side', 'L')
-            # A clk pin draws a clock-edge triangle pointing into the shape;
-            # push its name label past the triangle tip so the two don't overlap.
-            off = 12 if p['name'].lower() == 'clk' else (4 if side in ('L', 'R') else 5)
-            if side == 'L':
-                lx, ly, anch = px + off, py, tk.W
-            elif side == 'R':
-                lx, ly, anch = px - off, py, tk.E
-            elif side == 'T':
-                lx, ly, anch = px, py + off, tk.N
-            else:  # 'B'
-                lx, ly, anch = px, py - off, tk.S
+            lx, ly, anch = shape.pin_label_position(p, (px, py))
             draw(canvas.create_oval, px - 2.5, py - 2.5, px + 2.5, py + 2.5,
                  fill=self.ink(shape.color), outline=self.ink(shape.color), tags=("port", tag))
             if not p.get('hide_label'):
@@ -1146,6 +1139,8 @@ class CanvasManager:
                'next_id': src.get('next_id', 1),
                'width': src.get('width', 1700),
                'height': src.get('height', 1100)}
+        if "agent_layout" in src:
+            new["agent_layout"] = copy.deepcopy(src["agent_layout"])
         self.sheets.insert(index + 1, new)
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -1226,7 +1221,8 @@ class CanvasManager:
             'package_title': self.package_title,
             'active': self.active_sheet,
             'theme': getattr(self.app, 'theme', 'light'),
-            'sheets': [dict(name=s['name'], shapes=s['shapes'],
+            'sheets': [dict({key: _copy.deepcopy(s[key]) for key in ("agent_layout",) if key in s},
+                           name=s['name'], shapes=s['shapes'],
                             next_id=s.get('next_id', 1),
                             width=s.get('width', 1700),
                             height=s.get('height', 1100)) for s in self.sheets],
@@ -1236,7 +1232,8 @@ class CanvasManager:
         """Load either a v2 multi-sheet package or a legacy single-sheet file."""
         if 'sheets' in data:
             self.package_title = data.get('package_title', 'Untitled')
-            self.sheets = [{'name': s.get('name', f'Sheet {i + 1}'),
+            self.sheets = [{**{key: _copy.deepcopy(s[key]) for key in ("agent_layout",) if key in s},
+                            'name': s.get('name', f'Sheet {i + 1}'),
                             'shapes': s.get('shapes', []),
                             'next_id': s.get('next_id', 1),
                             'width': s.get('width', 1700),
@@ -1572,6 +1569,11 @@ class CanvasManager:
         new_dicts = []
         for src in self.clipboard:
             data = _copy.deepcopy(src)
+            # Pasted shapes get different IDs. An unmanaged copy of a proxy
+            # is a visible native bus and copied decorations are annotations.
+            if isinstance(data.get("params"), dict):
+                data["params"].pop("layout_proxy", None)
+                data["params"].pop("layout_harness_graphic", None)
             old_id = data.get('shape_id', 0)
             new_id = self.next_shape_id
             self.next_shape_id += 1
@@ -1828,11 +1830,27 @@ class CanvasManager:
         if shape.label_canvas_id:
             canvas.move(shape.label_canvas_id, dx, dy)
 
+    def assembly_children(self, shape):
+        layout = self.sheets[self.active_sheet].get("agent_layout", {})
+        record = layout.get("assemblies", {}).get(str(shape.shape_id), {})
+        ids = record.get("children")
+        return [obj for obj in self.shapes if str(obj.shape_id) in ids] if ids else []
+
+    def move_assembly_children(self, shape, dx, dy):
+        for child in self.assembly_children(shape):
+            child.x1 += dx
+            child.x2 += dx
+            child.y1 += dy
+            child.y2 += dy
+            self.move_block_items(child, dx, dy)
+
     def update_image_raster(self, shape, *, create=False, preview=False):
         from image_assets import render_image
 
         canvas = self.app.canvas
         x, y, _, _ = shape.get_bounds()
+        if create and not preview and self.app.viewport_images.restore_cached(shape):
+            return
         raster = render_image(shape, canvas.zoom, preview=preview)
         if create or shape.canvas_id is None:
             shape.canvas_id = canvas.create_raster(x, y, raster, tags="shape")
@@ -1845,7 +1863,8 @@ class CanvasManager:
     def plain_preview_wire(self, shape):
         """A wire that can share an interactive raster layer without losing detail."""
         return (shape.shape_type in ("line", "ortho_line") and not shape.annotation
-                and not (shape.bus or shape.label or shape.net_name or shape.slice_label)
+                and not (shape.bus or shape.label or shape.net_name or shape.slice_label
+                         or (shape.params or {}).get("layout_proxy"))
                 and self.wire_arrow(shape) == tk.NONE and not dash_tuple(shape))
 
     def update_wire_geometry(self, shape):
@@ -1854,6 +1873,16 @@ class CanvasManager:
             self.redraw_shape(shape)
             return
         self.app.canvas.coords(shape.canvas_id, *self.wire_canvas_coords(shape))
+        if (shape.params or {}).get("layout_proxy"):
+            record = self.sheets[self.active_sheet].get("agent_layout", {}).get("routes", {})
+            graphics = record.get(str(shape.shape_id), {}).get("graphics", {})
+            start = self._routing_target(graphics.get("bundle_start"))
+            end = self._routing_target(graphics.get("bundle_end"))
+            if start and end and start.annotation and end.annotation:
+                start.x1, start.y1 = shape.x1, shape.y1
+                end.x2, end.y2 = shape.x2, shape.y2
+                self.update_wire_geometry(start)
+                self.update_wire_geometry(end)
         if shape.label_canvas_id:
             self.app.canvas.coords(shape.label_canvas_id,
                                    (shape.x1 + shape.x2) / 2 + shape.label_offset_x,
