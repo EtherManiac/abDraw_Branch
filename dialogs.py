@@ -345,9 +345,11 @@ class PortEditorDialog:
     """Add / remove named pins on a block shape."""
     SIDES = [("Left", "L"), ("Right", "R"), ("Top", "T"), ("Bottom", "B")]
 
-    def __init__(self, parent, title, ports):
+    def __init__(self, parent, title, ports, *, image_pins=False):
         self.result = None
         self.ports = [dict(p) for p in ports]
+        self.original_ports = [(p["name"], draft) for p, draft in zip(ports, self.ports)]
+        self.image_pins = image_pins
         self.dialog = tk.Toplevel(parent)
         self.dialog.title(title)
         self.dialog.transient(parent)
@@ -358,7 +360,7 @@ class PortEditorDialog:
         f.pack(fill=tk.BOTH, expand=True)
 
         ttk.Label(f, text="Pins (name — side):").pack(anchor=tk.W)
-        self.listbox = tk.Listbox(f, height=10)
+        self.listbox = tk.Listbox(f, height=10, exportselection=False)
         self.listbox.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
         self.listbox.bind("<Double-Button-1>", lambda e: self.rename_port())
 
@@ -375,6 +377,16 @@ class PortEditorDialog:
                      values=[s[0] for s in self.SIDES]).pack(side=tk.LEFT, padx=4)
         ttk.Button(addf, text="Add", command=self.add_port).pack(side=tk.LEFT, padx=2)
         ttk.Button(addf, text="Add Range…", command=self.add_range).pack(side=tk.LEFT, padx=2)
+
+        if image_pins:
+            position_row = ttk.Frame(f)
+            position_row.pack(fill=tk.X, pady=(6, 0))
+            ttk.Label(position_row, text="Edge position % (blank = auto):").pack(side=tk.LEFT)
+            self.position_var = tk.StringVar()
+            ttk.Entry(position_row, textvariable=self.position_var, width=8).pack(side=tk.LEFT, padx=4)
+            ttk.Button(position_row, text="Apply Side / Position",
+                       command=self.update_placement).pack(side=tk.LEFT)
+            self.listbox.bind("<<ListboxSelect>>", self.load_placement)
 
         editf = ttk.Frame(f)
         editf.pack(fill=tk.X, pady=6)
@@ -401,7 +413,44 @@ class PortEditorDialog:
     def refresh(self):
         self.listbox.delete(0, tk.END)
         for p in self.ports:
-            self.listbox.insert(tk.END, f"{p['name']}  —  {self._side_label(p.get('side', 'L'))}")
+            side = self._side_label(p.get('side', 'L'))
+            position = p.get("position")
+            if position is not None:
+                side += f"  ({position * 100:g}%)"
+            self.listbox.insert(tk.END, f"{p['name']}  —  {side}")
+
+    def load_placement(self, event):
+        selection = self.listbox.curselection()
+        if selection:
+            pin = self.ports[selection[0]]
+            self.side_var.set(self._side_label(pin.get("side", "L")))
+            position = pin.get("position")
+            self.position_var.set("" if position is None else f"{position * 100:g}")
+
+    def apply_placement(self, pin):
+        value = self.position_var.get().strip() if self.image_pins else ""
+        position = None
+        if value:
+            try:
+                position = float(value) / 100
+            except ValueError:
+                position = -1
+            if not 0 <= position <= 1:
+                messagebox.showerror("Pin Position", "Enter a percentage from 0 to 100.",
+                                     parent=self.dialog)
+                return False
+        pin["side"] = self._side_code(self.side_var.get())
+        if position is None:
+            pin.pop("position", None)
+        else:
+            pin["position"] = position
+        return True
+
+    def update_placement(self):
+        selection = self.listbox.curselection()
+        if selection and self.apply_placement(self.ports[selection[0]]):
+            self.refresh()
+            self.listbox.selection_set(selection[0])
 
     def add_port(self):
         name = self.name_var.get().strip()
@@ -410,8 +459,10 @@ class PortEditorDialog:
         if any(p['name'] == name for p in self.ports):
             messagebox.showinfo("Duplicate", f"A pin named '{name}' already exists.")
             return
-        self.ports.append({'name': name, 'side': self._side_code(self.side_var.get()),
-                           'direction': 'inout'})
+        pin = {"name": name, "direction": "inout"}
+        if not self.apply_placement(pin):
+            return
+        self.ports.append(pin)
         self.name_var.set("")
         self.refresh()
 
@@ -492,6 +543,9 @@ class PortEditorDialog:
             self.refresh()
 
     def ok_clicked(self):
+        retained = {id(pin) for pin in self.ports}
+        self.pin_names = {name: draft["name"] for name, draft in self.original_ports
+                          if id(draft) in retained}
         self.result = self.ports
         self.dialog.destroy()
 

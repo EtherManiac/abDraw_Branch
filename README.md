@@ -37,6 +37,9 @@ No external EDA tooling required — abDraw runs anywhere Python and Tkinter run
   validate the schematic, flagging unconnected pins.
 
 ### Drawing & annotation
+- **Image-backed blocks** — import hardware photos, board layouts, or connector
+  images directly into a schematic. Add named pins along any edge and connect
+  them with the same wire tools used for other blocks.
 - **Shape tools** — Select, Line, Arrow, Rectangle, Square, Circle, Ellipse,
   Triangle, with adjustable thickness, stroke color, and grid snapping.
 - **Group selection** — marquee-drag to select multiple shapes (tested against each
@@ -71,7 +74,7 @@ No external EDA tooling required — abDraw runs anywhere Python and Tkinter run
 - **Python 3.8+**
 - **Tkinter** — bundled with most Python installs (`python -m tkinter` to verify;
   on Debian/Ubuntu: `sudo apt install python3-tk`)
-- **Pillow** — for PNG/PDF export: `pip install Pillow`
+- **Pillow** — for image import and PNG/PDF export: `pip install Pillow`
 
 ## Getting started
 
@@ -91,9 +94,32 @@ python main.py
 | `canvas_manager.py` | Rendering, the orthogonal router, junctions, multi-sheet state, netlist. |
 | `shapes.py` | `Shape` and `Port` data structures with JSON round-tripping. |
 | `file_manager.py` | JSON save/load and the PIL-based PNG/PDF export engine. |
+| `image_assets.py` | Embedded PNG encoding and raster scaling for the canvas and export. |
 | `dialogs.py` | Tk dialog classes (label, sheet size, note style, pin range, port editor, special pins, text input). |
 
 ## Usage notes
+
+### Image-backed blocks
+
+1. Click **🖼 Image** on the toolbar or choose **Edit > Insert Image…** to open
+   a PNG, JPG, JPEG, BMP, or GIF file. GIFs import their first frame. You can
+   also copy an image from another app and press **Ctrl+V** in the drawing.
+   Clipboard image support depends on Pillow and the desktop environment.
+2. Drag the block to move it. Drag a corner handle to resize it with its aspect
+   ratio preserved. Use **Ctrl+H** to toggle grid snapping for free positioning.
+   **Ctrl+C** and **Ctrl+V** duplicate the selected block. **Ctrl+Shift+V**
+   pastes an abDraw selection at its original position. **Delete** removes it.
+3. Double-click the image or select it and press **Ctrl+P** to open **Edit
+   Pins**. Choose a side and optionally enter an edge percentage, measured
+   from the top on left and right edges or from the left on top and bottom
+   edges. Leave the percentage blank for automatic spacing. Use **Apply Side /
+   Position** to update a selected pin. Draw a wire to the pin dot. Connected
+   wires follow the pin when the image moves or resizes.
+4. Save the drawing normally. The `.abdraw` file embeds the images, including
+   transparency. Sheet and package PNG/PDF exports composite the images onto
+   the page. Image pins also appear in the electrical netlist.
+
+### General
 
 - Pick a tool from the toolbar, then draw on the canvas. **Select** moves and edits
   existing shapes; drag a wire endpoint onto a pin to connect it.

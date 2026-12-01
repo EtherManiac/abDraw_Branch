@@ -250,6 +250,7 @@ class FileManager:
         """
         from PIL import Image, ImageDraw
         from canvas_manager import LINE_TYPES
+        from image_assets import render_image
 
         cm = self.app.canvas_manager
         shapes = cm.shapes_for_sheet(index)
@@ -293,6 +294,10 @@ class FileManager:
             wires = [s for s in shapes if s.shape_type in LINE_TYPES]
 
             for s in blocks:
+                if s.shape_type == "image":
+                    raster = render_image(s)
+                    x, y, _, _ = s.get_bounds()
+                    img.paste(raster, tuple(round(v) for v in T(x, y)), raster)
                 self._img_block(draw, s, T)
             for s in wires:
                 if s.shape_type == "block_arrow":

@@ -5,12 +5,14 @@
 Main application class for abDraw
 """
 import tkinter as tk
-from tkinter import ttk, colorchooser, messagebox, simpledialog
+from tkinter import ttk, colorchooser, filedialog, messagebox, simpledialog
+from hashlib import sha256
 import math
 from functools import partial
 
 from shapes import Shape, make_primitive_ports, set_port_grid, STANDARD_PINS
 from file_manager import FileManager
+from image_assets import IMAGE_FORMATS, embed_image
 from canvas_manager import (CanvasManager, LINE_TYPES,
                             DASH_PATTERNS, DASH_ORDER, DASH_LABELS)
 from dialogs import (LabelInputDialog, SheetSizeDialog, NoteStyleDialog,
@@ -83,6 +85,23 @@ class ZoomCanvas(tk.Canvas):
     def __init__(self, master, **kw):
         super().__init__(master, **kw)
         self.zoom = 1.0
+        self._raster_refs = {}
+
+    def create_raster(self, x, y, raster, **kw):
+        from PIL import ImageTk
+
+        photo = ImageTk.PhotoImage(raster, master=self)
+        item = super().create_image(self._w2s(x), self._w2s(y),
+                                    image=photo, anchor=tk.NW, **kw)
+        self._raster_refs[item] = photo
+        return item
+
+    def delete(self, *tags):
+        if self._raster_refs:
+            for tag in tags:
+                for item in self.find_withtag(tag):
+                    self._raster_refs.pop(item, None)
+        super().delete(*tags)
 
     def _w2s(self, v):
         return v * self.zoom
@@ -244,6 +263,7 @@ class DrawingApp:
         self.resizing_shape = False
         self.resize_handle = None
         self.resize_center = None
+        self._clipboard_image_at_copy = None
 
         # Group (marquee) selection state — Phase A
         self.marquee_start = None   # (x, y) canvas coords, or None
@@ -315,9 +335,10 @@ class DrawingApp:
         edit_menu.add_command(label="Undo", command=self.canvas_manager.undo, accelerator="Ctrl+Z")
         edit_menu.add_command(label="Redo", command=self.canvas_manager.redo, accelerator="Ctrl+Y")
         edit_menu.add_separator()
-        edit_menu.add_command(label="Copy", command=self.canvas_manager.copy_shape, accelerator="Ctrl+C")
-        edit_menu.add_command(label="Paste", command=self.canvas_manager.paste_shape, accelerator="Ctrl+V")
+        edit_menu.add_command(label="Copy", command=self.copy_selection, accelerator="Ctrl+C")
+        edit_menu.add_command(label="Paste", command=self.paste_selection, accelerator="Ctrl+V")
         edit_menu.add_command(label="Paste in Place", command=lambda: self.canvas_manager.paste_shape(in_place=True), accelerator="Ctrl+Shift+V")
+        edit_menu.add_command(label="Insert Image...", command=self.insert_image)
         edit_menu.add_command(label="Delete", command=self.delete_selected, accelerator="Delete")
         edit_menu.add_separator()
         edit_menu.add_command(label="Add Label to Shape", command=self.add_label_to_selected, accelerator="Ctrl+L")
@@ -495,6 +516,9 @@ class DrawingApp:
         btn_save.pack(side=tk.LEFT, padx=2)
         ToolTip(btn_save, "Save drawing (Ctrl+S)")
 
+        image_button = ttk.Button(toolbar, text="🖼 Image", command=self.insert_image)
+        image_button.pack(side=tk.LEFT, padx=2)
+        ToolTip(image_button, "Insert Image")
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=10, fill=tk.Y)
 
         btn_undo = ttk.Button(toolbar, text="↶ Undo", command=self.canvas_manager.undo, width=8)
@@ -579,6 +603,97 @@ class DrawingApp:
         btn_delete.pack(side=tk.LEFT, padx=2)
         ToolTip(btn_delete, "Delete selected shape (Delete key)")
 
+    @staticmethod
+    def _clipboard_image():
+        try:
+            from PIL import Image, ImageGrab, UnidentifiedImageError
+        except ImportError:
+            return None
+
+        try:
+            contents = ImageGrab.grabclipboard()
+            return contents if isinstance(contents, Image.Image) else None
+        except (UnidentifiedImageError, Image.DecompressionBombError) as exc:
+            raise ValueError(str(exc)) from exc
+        except (OSError, NotImplementedError):
+            return None
+
+    @staticmethod
+    def _image_signature(image):
+        return (image.size, image.mode, sha256(image.convert("RGBA").tobytes()).digest())
+
+    def copy_selection(self):
+        cm = self.canvas_manager
+        if cm.selected_shape or cm.selected_shapes:
+            # A fresh abDraw copy takes precedence over an unchanged OS image.
+            try:
+                image = self._clipboard_image()
+                self._clipboard_image_at_copy = self._image_signature(image) if image else None
+            except (OSError, ValueError):
+                self._clipboard_image_at_copy = None
+            cm.copy_shape()
+
+    def paste_selection(self, event=None):
+        if event is not None and event.widget.winfo_class() in (
+                "Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"):
+            return
+        try:
+            image = self._clipboard_image()
+            if image is not None and (self._clipboard_image_at_copy is None
+                    or self._image_signature(image) != self._clipboard_image_at_copy):
+                data, size = embed_image(image)
+                self._add_image_block(data, size)
+                self._clipboard_image_at_copy = None
+                return "break"
+            if image is None:
+                self._clipboard_image_at_copy = None
+        except (OSError, ValueError, tk.TclError) as exc:
+            self._show_image_error(exc)
+            return "break"
+        self.canvas_manager.paste_shape()
+
+    def insert_image(self):
+        filename = filedialog.askopenfilename(
+            parent=self.root, title="Insert Image",
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.bmp *.gif"),
+                       ("All files", "*.*")])
+        if not filename:
+            return
+        try:
+            from PIL import Image
+        except ImportError:
+            self._show_image_error("Image import requires Pillow. Install it with pip install Pillow.")
+            return
+        try:
+            with Image.open(filename, formats=IMAGE_FORMATS) as image:
+                data, size = embed_image(image)
+            self._add_image_block(data, size)
+        except (OSError, ValueError, Image.DecompressionBombError, tk.TclError) as exc:
+            self._show_image_error(exc)
+
+    def _show_image_error(self, error):
+        messagebox.showerror("Insert Image", f"Could not load the image.\n\n{error}",
+                             parent=self.root)
+
+    def _add_image_block(self, data, size):
+        canvas = self.canvas
+        width, height = size
+        view_width = canvas.winfo_width() / canvas.zoom
+        view_height = canvas.winfo_height() / canvas.zoom
+        scale = min(1, min(600, view_width * 0.6) / width,
+                    min(450, view_height * 0.6) / height)
+        width, height = width * scale, height * scale
+        x = canvas.canvasx(canvas.winfo_width() / 2) - width / 2
+        y = canvas.canvasy(canvas.winfo_height() / 2) - height / 2
+        shape = Shape(x, y, x + width, y + height, self.current_color,
+                      self.line_width, "image", image_data=data)
+        cm = self.canvas_manager
+        self.select_tool("select")
+        cm.add_shape(shape)
+        cm.selected_shape = shape
+        self._reapply_selection_highlight()
+        self.status_bar.config(text="Image inserted — drag corners to resize or press Ctrl+P to edit pins")
+
     def setup_bindings(self):
         self.canvas.bind("<Button-1>", self.on_press)
         self.canvas.bind("<Button-3>", self.on_right_click)
@@ -592,8 +707,8 @@ class DrawingApp:
         self.root.bind("<Control-s>", lambda e: self.file_manager.save_drawing())
         self.root.bind("<Control-z>", lambda e: self.canvas_manager.undo())
         self.root.bind("<Control-y>", lambda e: self.canvas_manager.redo())
-        self.root.bind("<Control-c>", lambda e: self.canvas_manager.copy_shape())
-        self.root.bind("<Control-v>", lambda e: self.canvas_manager.paste_shape())
+        self.root.bind("<Control-c>", lambda e: self.copy_selection())
+        self.root.bind("<Control-v>", self.paste_selection)
         self.root.bind("<Control-Shift-V>", lambda e: self.canvas_manager.paste_shape(in_place=True))
         self.root.bind("<Delete>", lambda e: self.delete_selected())
         self.root.bind("<Control-g>", lambda e: self.toggle_grid_shortcut())
@@ -896,17 +1011,22 @@ class DrawingApp:
         """Update ortho preview on plain mouse movement (no button held)."""
         if self.ortho_in_progress:
             x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
-            if self.snap_to_grid:
-                x, y = self.snap_point(x, y)
+            x, y = self._snap_wire_draw_point(x, y)
             self._update_ortho_preview(x, y)
 
     def on_right_click(self, event):
         """Right-click: finalize an in-progress ortho line at the cursor position."""
         if self.ortho_in_progress:
             x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
-            if self.snap_to_grid:
-                x, y = self.snap_point(x, y)
+            x, y = self._snap_wire_draw_point(x, y)
             self._finalize_ortho_line(x, y)
+
+    def _snap_wire_draw_point(self, x, y):
+        # Image pins may sit between grid points to match a photographed device.
+        sx, sy, target = self.canvas_manager.get_snap_point(x, y, max_dist=8)
+        if target and target.shape_type == "image":
+            return sx, sy
+        return self.snap_point(x, y)
 
     def on_press(self, event):
         # Convert viewport pixels to canvas coords so hit-testing and
@@ -915,8 +1035,7 @@ class DrawingApp:
 
         # --- Ortho click-to-place drawing ---
         if self.current_tool in ("ortho_line", "ortho_arrow"):
-            if self.snap_to_grid:
-                x, y = self.snap_point(x, y)
+            x, y = self._snap_wire_draw_point(x, y)
             if not self.ortho_in_progress:
                 # First click — set start point
                 self.ortho_in_progress = True
@@ -937,7 +1056,9 @@ class DrawingApp:
             return
 
         # Snap for regular drawing tools
-        if self.current_tool != "select" and self.snap_to_grid:
+        if self.current_tool in ("line", "arrow"):
+            x, y = self._snap_wire_draw_point(x, y)
+        elif self.current_tool != "select" and self.snap_to_grid:
             x, y = self.snap_point(x, y)
 
         if self.current_tool == "text":
@@ -1154,6 +1275,8 @@ class DrawingApp:
     def _drag_group_move(self, x, y):
         dx = x - self.canvas_manager.drag_data["x"]
         dy = y - self.canvas_manager.drag_data["y"]
+        if dx or dy:
+            self._record_drag_start()
         self._translate_group(dx, dy)
         self.canvas_manager.drag_data["x"] = x
         self.canvas_manager.drag_data["y"] = y
@@ -1192,7 +1315,27 @@ class DrawingApp:
         if self.snap_to_grid:
             x, y = self.snap_point(x, y)
 
-        if shape.shape_type == "square":
+        if shape.shape_type == "image":
+            self._record_drag_start()
+            left = self.resize_handle in ("nw", "sw")
+            top = self.resize_handle in ("nw", "ne")
+            ax = shape.x2 if left else shape.x1
+            ay = shape.y2 if top else shape.y1
+            dx = ax - x if left else x - ax
+            dy = ay - y if top else y - ay
+            width, height = shape.x2 - shape.x1, shape.y2 - shape.y1
+            length = math.hypot(width, height)
+            ux, uy = width / length, height / length
+            length = max(8, dx * ux + dy * uy)
+            if left:
+                shape.x1 = ax - length * ux
+            else:
+                shape.x2 = ax + length * ux
+            if top:
+                shape.y1 = ay - length * uy
+            else:
+                shape.y2 = ay + length * uy
+        elif shape.shape_type == "square":
             if self.resize_handle == 'nw':   shape.x1, shape.y1 = x, y
             elif self.resize_handle == 'ne': shape.x2, shape.y1 = x, y
             elif self.resize_handle == 'sw': shape.x1, shape.y2 = x, y
@@ -1226,6 +1369,8 @@ class DrawingApp:
             elif self.resize_handle == 'se': shape.x2, shape.y2 = x, y
 
         self.canvas_manager.redraw_shape(shape)
+        if shape.shape_type == "image":
+            self.canvas_manager.update_connected_lines(shape)
         self.canvas.delete("resize_handle")
         self.draw_resize_handles(shape)
         self.canvas.delete("highlight")
@@ -1354,6 +1499,12 @@ class DrawingApp:
             self.canvas.create_oval(snap_x - 8, snap_y - 8, snap_x + 8, snap_y + 8,
                                     outline="blue", width=2, dash=(2, 2), tags="snap_indicator")
 
+    def _record_drag_start(self):
+        cm = self.canvas_manager
+        if not cm.drag_data.get("undo_recorded"):
+            cm.record_state()
+            cm.drag_data["undo_recorded"] = True
+
     def _drag_move(self, x, y):
         if (not self.canvas_manager.selected_shape
                 or self.canvas_manager.editing_endpoint
@@ -1363,6 +1514,8 @@ class DrawingApp:
         dx = x - self.canvas_manager.drag_data["x"]
         dy = y - self.canvas_manager.drag_data["y"]
         shape = self.canvas_manager.selected_shape
+        if shape.shape_type == "image" and (dx or dy):
+            self._record_drag_start()
         self.canvas.move(shape.canvas_id, dx, dy)
         self.canvas.move("highlight", dx, dy)
         self.canvas.move("endpoint_handle", dx, dy)
@@ -1383,7 +1536,10 @@ class DrawingApp:
         self.file_manager.mark_modified()
 
     def _drag_tool_preview(self, x, y):
-        draw_x, draw_y = (self.snap_point(x, y) if self.snap_to_grid else (x, y))
+        if self.current_tool in ("line", "arrow"):
+            draw_x, draw_y = self._snap_wire_draw_point(x, y)
+        else:
+            draw_x, draw_y = self.snap_point(x, y)
         if self.canvas_manager.temp_shape:
             self.canvas.delete(self.canvas_manager.temp_shape)
         self.canvas_manager.temp_shape = self.draw_preview(
@@ -1433,6 +1589,8 @@ class DrawingApp:
                 x, y = edge
             elif self.snap_to_grid:
                 x, y = self.snap_point(x, y)
+        elif self.current_tool in ("line", "arrow"):
+            x, y = self._snap_wire_draw_point(x, y)
         elif self.snap_to_grid:
             x, y = self.snap_point(x, y)
         self._release_draw(x, y)
@@ -1454,7 +1612,6 @@ class DrawingApp:
                 sdx, sdy = sx - self.group_anchor.x1, sy - self.group_anchor.y1
                 if abs(sdx) > 0.1 or abs(sdy) > 0.1:
                     self._translate_group(sdx, sdy)
-            self.canvas_manager.record_state()
             n = len(sel)
             self.status_bar.config(
                 text=f"Moved {n} object{'s' if n != 1 else ''} (group)")
@@ -1502,7 +1659,8 @@ class DrawingApp:
             # the drag (only redraw_shape ran on every tick) — snap them onto
             # the shape's new pin positions now.
             self.canvas_manager.update_connected_lines(shape)
-        self.canvas_manager.record_state()
+        if shape and shape.shape_type != "image":
+            self.canvas_manager.record_state()
         self.status_bar.config(text="Shape resized")
 
     def _release_label(self, x, y):
@@ -1599,8 +1757,10 @@ class DrawingApp:
         start_x = self.canvas_manager.drag_data.get("start_x", x)
         start_y = self.canvas_manager.drag_data.get("start_y", y)
         if abs(x - start_x) > 2 or abs(y - start_y) > 2:
+            shape = self.canvas_manager.selected_shape
+            if shape.shape_type == "image":
+                self._record_drag_start()
             if self.snap_to_grid:
-                shape = self.canvas_manager.selected_shape
                 snapped_x1, snapped_y1 = self.snap_point(shape.x1, shape.y1)
                 snap_dx = snapped_x1 - shape.x1
                 snap_dy = snapped_y1 - shape.y1
@@ -1620,7 +1780,8 @@ class DrawingApp:
                     for wp in shape.waypoints:
                         wp[0] += snap_dx;  wp[1] += snap_dy
                     self.canvas_manager.update_connected_lines(shape)
-            self.canvas_manager.record_state()
+            if shape.shape_type != "image":
+                self.canvas_manager.record_state()
 
     def _release_draw(self, x, y):
         if self.current_tool == "text":
@@ -1676,14 +1837,12 @@ class DrawingApp:
             if line_shape.shape_type in ("ortho_line", "ortho_arrow"):
                 line_shape.manual_route = bool(line_shape.waypoints)
             self.canvas_manager.redraw_shape(line_shape)
-            self.canvas_manager.record_state()
-            self.file_manager.mark_modified()
+            self.canvas_manager.redraw_junctions()
             self.status_bar.config(text="Wire connected to " + ", ".join(connected))
         return bool(connected)
 
     def on_double_click(self, event):
-        """Double-click: edit text shapes only.
-        Ortho lines are finalized via right-click or Enter — not double-click."""
+        """Open a shape's editor or insert a waypoint on an existing wire."""
         if self.current_tool != "select":
             return
         # Convert viewport pixels to canvas coords so hit-testing and
@@ -1693,6 +1852,10 @@ class DrawingApp:
         for item in reversed(items):
             if "shape" in self.canvas.gettags(item):
                 for shape in self.canvas_manager.shapes:
+                    if shape.canvas_id == item and shape.shape_type == "image":
+                        self.interaction = None
+                        self.edit_ports_of_selected(shape)
+                        return
                     if shape.canvas_id == item and shape.shape_type == "text":
                         self.edit_text_shape(shape)
                         return
@@ -1910,7 +2073,8 @@ class DrawingApp:
                                     outline="blue", dash=(5, 5), width=2, tags="highlight"
                                 )
                         else:
-                            coords = self.canvas.coords(item)
+                            coords = (shape.get_bounds() if shape.shape_type == "image"
+                                      else self.canvas.coords(item))
                             if len(coords) >= 4:
                                 self.canvas.create_rectangle(
                                     min(coords[0::2]) - 5, min(coords[1::2]) - 5,
@@ -1930,7 +2094,7 @@ class DrawingApp:
                             self.draw_endpoint_handles(shape)
                             self.status_bar.config(
                                 text=f"Selected {shape.shape_type} — drag endpoints to connect")
-                        elif shape.shape_type in ["rectangle", "square", "circle", "ellipse",
+                        elif shape.shape_type in ["image", "rectangle", "square", "circle", "ellipse",
                                                   "triangle", "mux", "register", "adder"]:
                             self.draw_resize_handles(shape)
                             self.status_bar.config(
@@ -2355,7 +2519,8 @@ class DrawingApp:
                         b[0] - 5, b[1] - 5, b[2] + 5, b[3] + 5,
                         outline="blue", dash=(5, 5), width=2, tags="highlight")
             else:
-                coords = self.canvas.coords(item)
+                coords = (shape.get_bounds() if shape.shape_type == "image"
+                          else self.canvas.coords(item))
                 if len(coords) >= 4:
                     self.canvas.create_rectangle(
                         min(coords[0::2]) - 5, min(coords[1::2]) - 5,
@@ -2365,7 +2530,7 @@ class DrawingApp:
                 self.draw_ortho_handles(shape)
             elif shape.shape_type in ("line", "arrow", "block_arrow"):
                 self.draw_endpoint_handles(shape)
-            elif shape.shape_type in ["rectangle", "square", "circle", "ellipse",
+            elif shape.shape_type in ["image", "rectangle", "square", "circle", "ellipse",
                                       "triangle", "mux", "register", "adder"]:
                 self.draw_resize_handles(shape)
         elif cm.selected_shapes:
@@ -2674,18 +2839,33 @@ class DrawingApp:
             self.canvas_manager.record_state()
             self.status_bar.config(text="Label updated")
 
-    def edit_ports_of_selected(self):
-        if not self.canvas_manager.selected_shape:
+    def edit_ports_of_selected(self, shape=None):
+        shape = shape or self.canvas_manager.selected_shape
+        if not shape:
             messagebox.showinfo("No Selection", "Please select a shape first to edit its pins.")
             return
-        shape = self.canvas_manager.selected_shape
         if shape.shape_type in LINE_TYPES or shape.shape_type == "text":
             messagebox.showinfo("Cannot Add Pins",
                                 "Pins can only be added to block shapes "
                                 "(rectangle, square, circle, ellipse, triangle).")
             return
-        dialog = PortEditorDialog(self.root, "Edit Pins", list(shape.ports))
+        image_pins = shape.shape_type == "image"
+        dialog = PortEditorDialog(self.root, "Edit Pins", shape.ports, image_pins=image_pins)
         if dialog.result is not None:
+            if image_pins:
+                if dialog.result == shape.ports and all(
+                        dialog.pin_names.get(p["name"]) == p["name"] for p in shape.ports):
+                    return
+                self.canvas_manager.record_state()
+                for wire in self.canvas_manager.shapes:
+                    for conn in wire.connections[:]:
+                        if conn.get("target_id") == shape.shape_id:
+                            new_name = dialog.pin_names.get(conn.get("port_name"))
+                            if new_name is None:
+                                wire.connections.remove(conn)
+                                self.canvas_manager.redraw_shape(wire)
+                            else:
+                                conn["port_name"] = new_name
             shape.ports = dialog.result
             # Drop stale port bindings whose pin no longer exists.
             names = {p['name'] for p in shape.ports}
@@ -2696,7 +2876,8 @@ class DrawingApp:
                         c.pop('port_name', None)
             self.canvas_manager.redraw_shape(shape)
             self.canvas_manager.update_connected_lines(shape)
-            self.canvas_manager.record_state()
+            if not image_pins:
+                self.canvas_manager.record_state()
             self.status_bar.config(text=f"Pins updated ({len(shape.ports)} pin(s))")
 
     def special_pins_of_selected(self):

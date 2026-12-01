@@ -257,10 +257,15 @@ class Shape:
     # Corner radius (px) for a rectangle/square. 0 = square corners.
     corner_radius: float = 0
 
+    # Base64 PNG for image-backed blocks. Omitted for ordinary shapes.
+    image_data: Optional[str] = None
+
     def to_dict(self):
         """Convert shape to dictionary for saving"""
         data = asdict(self)
         data.pop('canvas_id', None)
+        if self.image_data is None:
+            data.pop('image_data')
         return data
 
     @classmethod
@@ -333,6 +338,13 @@ class Shape:
         same = self.ports_on_side(side)
         idx = same.index(port)
         n = len(same)
+        if self.shape_type == "image":
+            fraction = port.get("position")
+            if fraction is None:
+                fraction = (idx + 1) / (n + 1)
+            if side in ("L", "R"):
+                return (x1 if side == "L" else x2, y1 + fraction * (y2 - y1))
+            return (x1 + fraction * (x2 - x1), y1 if side == "T" else y2)
         if side in ('L', 'R'):
             ys = edge_positions(y1, y2, n)
             return (x1 if side == 'L' else x2, ys[idx])

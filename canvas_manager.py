@@ -493,6 +493,8 @@ class CanvasManager:
     # ==================================================================
 
     def add_shape(self, shape, record_undo=True):
+        if record_undo:
+            self.record_state()
         if shape.shape_id == 0:
             shape.shape_id = self.next_shape_id
             self.next_shape_id += 1
@@ -500,7 +502,6 @@ class CanvasManager:
         self.shapes.append(shape)
         if record_undo:
             self.redraw_junctions()
-            self.record_state()
 
     def wire_arrow(self, shape):
         """Tk arrow constant for a wire, honoring an explicit arrow_ends
@@ -523,7 +524,13 @@ class CanvasManager:
         arsh = (20, 24, 8) if is_bus else (16, 20, 6)
         dash = dash_tuple(shape)
 
-        if shape.shape_type in ("line", "arrow"):
+        if shape.shape_type == "image":
+            from image_assets import render_image
+
+            x, y, _, _ = shape.get_bounds()
+            shape.canvas_id = canvas.create_raster(x, y, render_image(shape, canvas.zoom),
+                                                   tags="shape")
+        elif shape.shape_type in ("line", "arrow"):
             shape.canvas_id = canvas.create_line(
                 shape.x1, shape.y1, shape.x2, shape.y2,
                 fill=self.ink(shape.color), width=lw, dash=dash,
