@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from math import ceil, floor
 from time import perf_counter
 import tkinter as tk
 
@@ -48,7 +49,7 @@ class ViewportImages:
         self.canvas = app.canvas
         self.sources = PixelCache(8 * 1024 * 1024)
         self.photos = PixelCache(32 * 1024 * 1024)
-        self.preview_photos = PixelCache(4 * 1024 * 1024)
+        self.preview_photos = PixelCache(16 * 1024 * 1024)
         self.displayed = {}
         self.outlines = {}
         self.outline_targets = {}
@@ -122,7 +123,7 @@ class ViewportImages:
             self.canvas.coords(self.outlines[item], *bounds)
         else:
             outline = self.canvas.create_rectangle(
-                *bounds, fill="#e6e6e6" if self.app.theme == "light" else "#454545",
+                *bounds, fill="",
                 outline="#788798", tags=("shape", "zoom_image_outline"))
             self.canvas.tag_lower(outline, item)
             self.outlines[item] = outline
@@ -132,13 +133,41 @@ class ViewportImages:
             self.canvas._raster_refs.pop(item, None)
             self.displayed.pop(item)
 
-    def _show(self, shape, key, photo, full):
+    def _show(self, shape, key, photo, full, offset=(0, 0)):
         item = shape.canvas_id
         if self.displayed.get(item) != (key, full):
             self.canvas.itemconfigure(item, image=photo, state="normal")
             self.canvas._raster_refs[item] = photo
             self.displayed[item] = (key, full)
+        left, top, _, _ = shape.get_bounds()
+        self.canvas.coords(item, left + offset[0] / self.canvas.zoom,
+                           top + offset[1] / self.canvas.zoom)
         self._remove_outline(item)
+
+    def _show_draft(self, shape, key, crop):
+        from PIL import Image, ImageTk
+
+        left, top, right, bottom = crop
+        width, height = key[1]
+        draft_key = (key, crop)
+        if self.displayed.get(shape.canvas_id) == (draft_key, False):
+            return
+        photo = self.preview_photos.get(draft_key)
+        if photo is None:
+            source = self.sources.get(shape.image_data)
+            if source is None:
+                from image_assets import render_image
+
+                scale = self.canvas.zoom * min(1, 384 / max(width, height))
+                source = render_image(shape, scale, preview=True)
+                self.sources.put(shape.image_data, source, source.size)
+            size = (right - left, bottom - top)
+            box = (left / width * source.width, top / height * source.height,
+                   right / width * source.width, bottom / height * source.height)
+            draft = source.resize(size, Image.Resampling.NEAREST, box=box)
+            photo = ImageTk.PhotoImage(draft, master=self.canvas)
+            self.preview_photos.put(draft_key, photo, size)
+        self._show(shape, draft_key, photo, False, (left, top))
 
     def refresh(self, interactive=False):
         canvas = self.canvas
@@ -147,7 +176,7 @@ class ViewportImages:
         y1 = y0 + canvas.winfo_height() / canvas.zoom
         live = {}
         wanted = {}
-        preview_pixels = 120_000
+        zoom = canvas.zoom
         for shape in self.app.canvas_manager.shapes:
             if shape.shape_type != "image" or shape is self.app._resizing_image:
                 continue
@@ -159,7 +188,7 @@ class ViewportImages:
             current = self.displayed.get(item)
             # Even offscreen, replace any wrongly scaled hit box with its outline.
             if right < x0 or left > x1 or bottom < y0 or top > y1:
-                if current is None or current[0] != key:
+                if current != (key, True):
                     self._outline(shape, bounds)
                 continue
             if current == (key, True):
@@ -170,24 +199,15 @@ class ViewportImages:
             if full is not None:
                 self._show(shape, key, full, True)
                 continue
-            if interactive:
-                draft = self.preview_photos.get(key)
-                source = self.sources.get(shape.image_data)
-                if draft is None and source is not None and area <= preview_pixels:
-                    from PIL import Image, ImageTk
-
-                    draft = ImageTk.PhotoImage(source.resize(size, Image.Resampling.BILINEAR),
-                                               master=canvas)
-                    self.preview_photos.put(key, draft, size)
-                    preview_pixels -= area
-                if draft is not None:
-                    self._show(shape, key, draft, False)
-                    continue
-            else:
+            if not interactive:
                 wanted.setdefault(key, []).append(shape)
-                if current == (key, False):
-                    continue
-            self._outline(shape, bounds)
+            margin = 12
+            crop = (max(0, floor((x0 - left) * zoom) - margin),
+                    max(0, floor((y0 - top) * zoom) - margin),
+                    min(size[0], ceil((x1 - left) * zoom) + margin),
+                    min(size[1], ceil((y1 - top) * zoom) + margin))
+            if crop[0] < crop[2] and crop[1] < crop[3]:
+                self._show_draft(shape, key, crop)
         for item in self.outlines.keys() - live.keys():
             if not (self.app._resizing_image and item == self.app._resizing_image.canvas_id):
                 self._remove_outline(item)

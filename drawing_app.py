@@ -182,7 +182,7 @@ class ZoomCanvas(tk.Canvas):
             except TypeError:
                 pass
         if "font" in kw:
-            kw["font"] = self._scale_font(kw["font"], z)
+            kw["font"] = self._scale_font(kw["font"], self.zoom)
         return kw
 
     def _styled(self, kw):
@@ -316,7 +316,6 @@ class DrawingApp:
         self._wheel_origin = None
         self._wire_preview = None
         self._raster_scroll = None
-        self._pin_labels_hidden = False
         self._zoom_grid_hidden = False
         set_port_grid(self.grid_spacing if self.snap_to_grid else 0)
 
@@ -2100,7 +2099,8 @@ class DrawingApp:
         # Convert viewport pixels to canvas coords so hit-testing and
         # placement stay correct when the sheet is scrolled.
         x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
-        items = self.canvas.find_overlapping(x - 5, y - 5, x + 5, y + 5)
+        bounds = (x - 5, y - 5, x + 5, y + 5)
+        items = self.canvas.find_overlapping(*bounds)
         for item in reversed(items):
             if "shape" in self.canvas.gettags(item):
                 item = self.viewport_images.hit_target(item)
@@ -2316,7 +2316,8 @@ class DrawingApp:
         self.editing_label = False
         self.label_shape = None
 
-        items = self.canvas.find_overlapping(x - 5, y - 5, x + 5, y + 5)
+        bounds = (x - 5, y - 5, x + 5, y + 5)
+        items = self.canvas.find_overlapping(*bounds)
         for item in reversed(items):
             if "shape" in self.canvas.gettags(item):
                 item = self.viewport_images.hit_target(item)
@@ -2913,11 +2914,6 @@ class DrawingApp:
             self._move_view_origin(*origin)
         if not interactive or not self._zoom_grid_hidden:
             self.draw_grid()
-        if interactive:
-            hide_labels = z < .55 or self._wire_preview is not None
-            if hide_labels != self._pin_labels_hidden:
-                self.canvas.itemconfigure("port_label", state="hidden" if hide_labels else "normal")
-                self._pin_labels_hidden = hide_labels
         if self._wire_preview is not None:
             self._wire_preview.draw()
         self.viewport_images.refresh(interactive)
@@ -3004,9 +3000,6 @@ class DrawingApp:
             self._zoom_grid_hidden = False
             self.draw_grid()
             self.canvas.itemconfigure("grid", state="disabled")
-        if self._pin_labels_hidden:
-            self._pin_labels_hidden = False
-            self.canvas.itemconfigure("port_label", state="normal")
         self.viewport_images.refresh()
 
     def _zoom_center(self, factor):
