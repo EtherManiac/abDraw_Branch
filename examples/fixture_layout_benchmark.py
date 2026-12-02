@@ -109,7 +109,7 @@ def run(original, output):
         for i in issues if i.severity == "error"]
     connectivity = lambda project: {net["name"]: sorted(net["pins"]) for net in project.netlist()["nets"]}
     assert connectivity(before) == connectivity(after), "The fixture's recorded associations changed."
-    after.save(after_path)
+    after.save_copy(after_path)
     start = perf_counter()
     after.preview_png(output / "fixture-after.png")
     result["after"]["preview_seconds"] = round(perf_counter()-start, 3)

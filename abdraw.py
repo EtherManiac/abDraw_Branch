@@ -365,18 +365,31 @@ class Project:
         return errors
 
     def save(self, path=None):
+        """Atomically save to the loaded file, or set the path on first save."""
         if path is None and self.path is None:
             raise ValueError("Specify a path for the first save.")
         path = Path(path if path is not None else self.path).resolve()
+        if self.path is not None and path != self.path:
+            raise ValueError("Save to the project you loaded. Use save_copy() only for an explicitly requested copy.")
+        self.signature = atomic_save(path, self._validated_data(), expected=self.signature)
+        self.path = path
+        return path
+
+    def save_copy(self, path):
+        """Write a deliberately requested copy without changing the active project path."""
+        path = Path(path).resolve()
+        if path == self.path:
+            raise ValueError("Use save() for the project you loaded.")
+        atomic_save(path, self._validated_data())
+        return path
+
+    def _validated_data(self):
         errors = self.validate()
         if errors:
             raise ValueError("\n".join(errors))
         for sheet in self.sheets:
             sheet.sync_connections()
-        expected = self.signature if self.path == path else None
-        self.signature = atomic_save(path, self.to_dict(), expected=expected)
-        self.path = path
-        return path
+        return self.to_dict()
 
     def _geometry(self):
         from canvas_manager import CanvasManager

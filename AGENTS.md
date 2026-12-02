@@ -2,6 +2,10 @@
 
 Use the headless Python API in `abdraw.py` for generated diagrams. It edits the same `Shape` model used by the GUI. Run scripts with Python 3.8 or newer from the repository root. Pillow is needed for image import, validation of embedded images, and PNG previews. Preview and netlist generation import the shared Tkinter modules but never create a Tk window.
 
+## Always edit the open project
+
+When the user is working in abDraw, load the exact `.abdraw` path they have open and call `project.save()` to publish there. Confirm the path with the user if it is ambiguous. The headless API does not discover which file the GUI has open. Create a separate project or backup only when the user specifically asks for one. `save()` on a loaded project rejects another destination. For a requested copy, call `save_copy(path)`, which keeps the original project bound to its existing path.
+
 ## Prefer the layout API for new wiring diagrams
 
 ```python
@@ -85,7 +89,7 @@ project.save()
 
 Look up existing objects by ID or inspect `sheet.shapes.values()`. Keep IDs and unrelated objects when revising a file. Use `modify_pin` to rename a connected pin, which updates wire bindings. Removing a pin or block detaches its wires at their last positions. Preserve manual bends unless the layout requires changing them. `save()` refreshes named endpoints and preserves explicit bends. Use `netlist()` to inspect nets, unconnected pins, and dangling connections, which may be intentional.
 
-Call `load()` once, save meaningful revisions atomically with `save()`, and let an open GUI watch the file. A same-path save checks the loaded or last-saved file signature. If the file has changed, reopen it before making further edits or save your revision to a different path. Avoid writing partial JSON directly to an open project.
+Call `load()` on the open project, save meaningful revisions atomically with `save()`, and let the GUI watch the file. A save checks the loaded or last-saved file signature. If it has changed, stop and reconcile the latest revision before saving. Avoid writing partial JSON directly to an open project.
 
 Run `python generate_demo.py demo.abdraw --step --preview demo.png` to see the workflow. Open the first revision, enable **View → Auto-Reload on External Changes**, and press Enter in the script to publish the next revision. Finish any live wire or drag in the GUI before expecting a reload.
 

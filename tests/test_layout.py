@@ -41,6 +41,14 @@ class LayoutTests(WorkspaceTest):
         shape_by_id = {shape.shape_id: shape for shape in cm.shapes}
         live = shape_by_id[first.shape_id]
         child = shape_by_id[child_id]
+        caption = shape_by_id[graphics["unknown"]]
+        pin_item = app.canvas.find_withtag("port_label")[0]
+        for zoom in (0.5, 1, 1.1, 1.5, 2, 1):
+            app.set_zoom(zoom, interactive=True)
+            for item, size in ((caption.canvas_id, caption.font_size),
+                               (live.label_canvas_id, live.label_size), (pin_item, 9)):
+                font = app.canvas.tk.splitlist(app.canvas.itemcget(item, "font"))
+                self.assertEqual(int(font[1]), -max(1, round(size * zoom)))
         before = child.get_bounds()
         cm.selected_shape = live
         cm.drag_data = {"x": live.x1, "y": live.y1}

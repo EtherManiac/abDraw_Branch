@@ -90,6 +90,7 @@ class ZoomCanvas(tk.Canvas):
         self._zoom_styles = {}
         self._applied_styles = {}
         self._next_style_tag = 0
+        self.pixel_fonts = False
 
     def create_raster(self, x, y, raster, **kw):
         from PIL import ImageTk
@@ -139,7 +140,9 @@ class ZoomCanvas(tk.Canvas):
                 and isinstance(font[1], (int, float)):
             size = font[1]
             new = max(1, int(round(abs(size) * zoom)))
-            new = -new if size < 0 else new
+            # A negative size tells Tk to use pixels. Agent layout and PNG
+            # export size glyphs in world pixels, independent of display DPI.
+            new = -new if size < 0 or self.pixel_fonts else new
             return (font[0], new) + tuple(font[2:])
         return font
 

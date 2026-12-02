@@ -973,7 +973,8 @@ class CanvasManager:
             draw(canvas.create_oval, px - 2.5, py - 2.5, px + 2.5, py + 2.5,
                  fill=self.ink(shape.color), outline=self.ink(shape.color), tags=("port", tag))
             if not p.get('hide_label'):
-                draw(canvas.create_text, lx, ly, text=p['name'], font=("Arial", 8),
+                draw(canvas.create_text, lx, ly, text=p['name'],
+                     font=("Arial", 9 if canvas.pixel_fonts else 8),
                      fill=lbl_col, anchor=anch, tags=("port", tag, "port_label"))
 
             # Clock-edge triangle on a pin literally named 'clk'.
@@ -1087,6 +1088,7 @@ class CanvasManager:
             return
         self._clear_canvas_items()
         rec = self.sheets[self.active_sheet]
+        self.app.canvas.pixel_fonts = any("agent_layout" in sheet for sheet in self.sheets)
         self.shapes = [Shape.from_dict(dict(sd)) for sd in rec.get('shapes', [])]
         highest_id = max((shape.shape_id for shape in self.shapes), default=0)
         self.next_shape_id = max(rec.get('next_id', 1), highest_id + 1)

@@ -18,6 +18,21 @@ class WorkspaceTest(unittest.TestCase):
 
 
 class ProjectTests(WorkspaceTest):
+    def test_loaded_project_saves_only_to_its_open_path(self):
+        live = self.folder / "live.abdraw"
+        other = self.folder / "different.abdraw"
+        Project("Initial").save(live)
+        project = Project.load(live)
+        project.title = "New revision"
+        with self.assertRaisesRegex(ValueError, "project you loaded"):
+            project.save(other)
+        self.assertFalse(other.exists())
+        project.save_copy(other)
+        self.assertEqual(Project.load(live).title, "Initial")
+        self.assertEqual(Project.load(other).title, "New revision")
+        project.save()
+        self.assertEqual(Project.load(live).title, "New revision")
+
     def test_demo_publishes_three_standalone_revisions(self):
         from generate_demo import generate
 
